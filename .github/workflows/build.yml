@@ -1,0 +1,1627 @@
+name: BroClient
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      loader:
+        description: 'Лоадер'
+        type: choice
+        options: [neoforge, forge]
+        default: neoforge
+      mc:
+        description: 'Версия Minecraft'
+        default: '1.21.11'
+
+env:
+  LOADER: ${{ inputs.loader || 'neoforge' }}
+  MC: ${{ inputs.mc || '1.21.11' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10'
+
+      - name: Generate sources
+        run: |
+          set -e
+          mkdir -p src/main/java/bro/client src/main/resources/META-INF .gen
+
+          cat > src/main/java/bro/client/Util.java <<'JAVA'
+          package bro.client;
+
+          import net.minecraft.client.Camera;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.gui.Font;
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.util.Mth;
+          import net.minecraft.world.entity.Entity;
+          import net.minecraft.world.entity.LivingEntity;
+          import net.minecraft.world.entity.animal.Animal;
+          import net.minecraft.world.entity.decoration.ArmorStand;
+          import net.minecraft.world.entity.monster.Monster;
+          import net.minecraft.world.entity.player.Inventory;
+          import net.minecraft.world.entity.player.Player;
+          import net.minecraft.world.level.ClipContext;
+          import net.minecraft.world.phys.AABB;
+          import net.minecraft.world.phys.HitResult;
+          import net.minecraft.world.phys.Vec3;
+
+          import java.lang.reflect.Field;
+          import java.lang.reflect.Method;
+          import java.util.ArrayDeque;
+          import java.util.ArrayList;
+          import java.util.Deque;
+          import java.util.List;
+          import java.util.Optional;
+
+          public final class Util {
+              public static Minecraft mc = Minecraft.getInstance();
+
+              public static final class Anim {
+                  public static float dt = 1f / 60f;
+                  public static boolean enabled = true;
+                  private static long last;
+                  public static void frame() {
+                      long now = System.nanoTime();
+                      if (last == 0) { last = now; return; }
+                      if (now - last < 500000L) return;
+                      dt = Math.min(0.1f, Math.max(0.0005f, (now - last) / 1e9f));
+                      last = now;
+                  }
+                  public static float clamp(float t) { return Math.max(0, Math.min(1, t)); }
+                  public static float to(float cur, float target, float speed) {
+                      if (!enabled) return target;
+                      float v = cur + (target - cur) * (1f - (float) Math.exp(-speed * dt));
+                      return Math.abs(target - v) < 0.001f ? target : v;
+                  }
+                  public static float to(float cur, float target) { return to(cur, target, 16f); }
+                  public static float to(float cur, boolean target) { return to(cur, target ? 1f : 0f); }
+                  public static int alpha(int rgb, float a) { return ((int) (clamp(a) * 255) << 24) | (rgb & 0xFFFFFF); }
+              }
+
+              public static final class Draw {
+                  public static boolean SCISSOR_MATRIX_AWARE = true;
+                  public static float scale = 1f;
+                  public static void rect(GuiGraphics g, int x, int y, int w, int h, int c) { if (w > 0 && h > 0) g.fill(x, y, x + w, y + h, c); }
+                  public static void round(GuiGraphics g, int x, int y, int w, int h, int r, int c) {
+                      if (w <= 0 || h <= 0) return;
+                      r = Math.max(0, Math.min(r, Math.min(w, h) / 2));
+                      if (r == 0) { rect(g, x, y, w, h, c); return; }
+                      for (int i = 0; i < r; i++) {
+                          int dy = r - 1 - i;
+                          int dx = (int) Math.round(r - Math.sqrt(Math.max(0, r * r - dy * dy)));
+                          rect(g, x + dx, y + i, w - dx * 2, 1, c);
+                          rect(g, x + dx, y + h - 1 - i, w - dx * 2, 1, c);
+                      }
+                      rect(g, x, y + r, w, h - r * 2, c);
+                  }
+                  public static void shadow(GuiGraphics g, int x, int y, int w, int h, int r) {
+                      for (int i = 3; i >= 1; i--) round(g, x - i, y - i + 1, w + i * 2, h + i * 2, r + i, 0x14000000);
+                  }
+                  public static void grad(GuiGraphics g, int x, int y, int w, int h, int a, int b) { g.fillGradient(x, y, x + w, y + h, a, b); }
+                  public static void text(GuiGraphics g, Font f, String s, int x, int y, int c) { g.drawString(f, s, x, y, c, false); }
+                  public static void textC(GuiGraphics g, Font f, String s, int cx, int y, int c) { text(g, f, s, cx - f.width(s) / 2, y, c); }
+                  public static void textR(GuiGraphics g, Font f, String s, int rx, int y, int c) { text(g, f, s, rx - f.width(s), y, c); }
+                  public static void scissor(GuiGraphics g, int x, int y, int w, int h) {
+                      if (SCISSOR_MATRIX_AWARE) g.enableScissor(x, y, x + w, y + h);
+                      else g.enableScissor((int) (x * scale), (int) (y * scale), (int) ((x + w) * scale), (int) ((y + h) * scale));
+                  }
+                  public static void unscissor(GuiGraphics g) { g.disableScissor(); }
+                  public static int hsv(float h, float s, float v) { return 0xFF000000 | (java.awt.Color.HSBtoRGB(h % 1f, clamp(s), clamp(v)) & 0xFFFFFF); }
+                  public static float[] toHsv(int rgb) { return java.awt.Color.RGBtoHSB((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, null); }
+                  public static int mix(int a, int b, float t) {
+                      t = clamp(t);
+                      int r = (int) (((a >> 16) & 255) + (((b >> 16) & 255) - ((a >> 16) & 255)) * t);
+                      int gg = (int) (((a >> 8) & 255) + (((b >> 8) & 255) - ((a >> 8) & 255)) * t);
+                      int bb = (int) ((a & 255) + ((b & 255) - (a & 255)) * t);
+                      return 0xFF000000 | (r << 16) | (gg << 8) | bb;
+                  }
+              }
+
+              public static final class Compat {
+                  public static final List<String> LOG = new ArrayList<>();
+                  private static boolean init;
+                  private static Method mFov, mRange, mSelect, mLook, mUp;
+                  private static Field fSelected, fInvuln;
+                  private static void ok(String s) { LOG.add("+ " + s); }
+                  private static void no(String s) { LOG.add("- " + s + " (fallback)"); }
+                  private static void ensure() {
+                      if (init) return;
+                      Minecraft m = Minecraft.getInstance();
+                      if (m == null || m.gameRenderer == null) return;
+                      init = true;
+                      try {
+                          for (Method x : m.gameRenderer.getClass().getDeclaredMethods()) {
+                              Class<?>[] p = x.getParameterTypes();
+                              if (p.length == 3 && p[0] == Camera.class && p[1] == float.class && p[2] == boolean.class
+                                      && (x.getReturnType() == float.class || x.getReturnType() == double.class)) {
+                                  x.setAccessible(true); mFov = x; break;
+                              }
+                          }
+                          if (mFov != null) ok("GameRenderer FOV"); else no("GameRenderer FOV");
+                      } catch (Throwable t) { no("GameRenderer FOV"); }
+                      try { mRange = Player.class.getMethod("entityInteractionRange"); ok("entityInteractionRange"); }
+                      catch (Throwable t) { no("entityInteractionRange -> 3.0"); }
+                      try { mSelect = Inventory.class.getMethod("setSelectedSlot", int.class); ok("setSelectedSlot"); }
+                      catch (Throwable t) {
+                          try { fSelected = Inventory.class.getField("selected"); ok("Inventory.selected"); }
+                          catch (Throwable t2) { no("inventory select"); }
+                      }
+                      try { fInvuln = Entity.class.getField("invulnerableTime"); ok("invulnerableTime"); }
+                      catch (Throwable t) { no("invulnerableTime -> hurtTime"); }
+                      try { mLook = Camera.class.getMethod("getLookVector"); mUp = Camera.class.getMethod("getUpVector"); ok("Camera basis"); }
+                      catch (Throwable t) { no("Camera basis -> rotation math"); }
+                  }
+                  public static List<String> report() { ensure(); return LOG; }
+                  public static double fov(float pt) {
+                      ensure();
+                      Minecraft m = Minecraft.getInstance();
+                      if (mFov != null) try {
+                          double d = ((Number) mFov.invoke(m.gameRenderer, m.gameRenderer.getMainCamera(), pt, true)).doubleValue();
+                          if (d > 1 && d < 179) return d;
+                      } catch (Throwable ignored) {}
+                      double b = m.options.fov().get();
+                      if (m.player != null && m.player.isSprinting()) b *= 1.075;
+                      return b;
+                  }
+                  public static Vec3[] basis(float pt) {
+                      ensure();
+                      Minecraft m = Minecraft.getInstance();
+                      Camera cam = m.gameRenderer.getMainCamera();
+                      if (mLook != null && mUp != null) try {
+                          Vec3 f = ((Vec3) mLook.invoke(cam)).normalize();
+                          Vec3 u = ((Vec3) mUp.invoke(cam)).normalize();
+                          Vec3 r = f.cross(u).normalize();
+                          return new Vec3[]{f, r, r.cross(f).normalize()};
+                      } catch (Throwable ignored) {}
+                      Entity v = cam.getEntity() != null ? cam.getEntity() : m.player;
+                      if (v == null) return null;
+                      double yr = Math.toRadians(v.getViewYRot(pt)), pr = Math.toRadians(v.getViewXRot(pt));
+                      double cy = Math.cos(yr), sy = Math.sin(yr), cp = Math.cos(pr), sp = Math.sin(pr);
+                      return new Vec3[]{new Vec3(-sy * cp, -sp, cy * cp), new Vec3(-cy, 0, -sy), new Vec3(-sy * sp, cp, cy * sp)};
+                  }
+                  public static double reach(Player p) {
+                      ensure();
+                      if (mRange != null) try { return ((Number) mRange.invoke(p)).doubleValue(); } catch (Throwable ignored) {}
+                      return 3.0;
+                  }
+                  public static void select(Inventory inv, int slot) {
+                      ensure();
+                      if (mSelect != null) try { mSelect.invoke(inv, slot); return; } catch (Throwable ignored) {}
+                      if (fSelected != null) try { fSelected.setInt(inv, slot); } catch (Throwable ignored) {}
+                  }
+                  public static int invuln(Entity e) {
+                      ensure();
+                      if (fInvuln != null) try { return fInvuln.getInt(e); } catch (Throwable ignored) {}
+                      return e.hurtTime;
+                  }
+                  public static int ping() {
+                      Minecraft m = Minecraft.getInstance();
+                      if (m.getConnection() == null || m.player == null) return 0;
+                      var pi = m.getConnection().getPlayerInfo(m.player.getUUID());
+                      return pi == null ? 0 : pi.getLatency();
+                  }
+              }
+
+              public static final class Rot {
+                  public static Vec3 eyes(Player p) { return p.getEyePosition(); }
+                  public static Vec3 aim(Entity e, boolean head) {
+                      return new Vec3(e.getX(), head ? e.getEyeY() - 0.1 : e.getBoundingBox().getCenter().y, e.getZ());
+                  }
+                  public static float[] to(Vec3 from, Vec3 to) {
+                      double dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
+                      double flat = Math.sqrt(dx * dx + dz * dz);
+                      return new float[]{(float) Math.toDegrees(Math.atan2(dz, dx)) - 90f, (float) -Math.toDegrees(Math.atan2(dy, flat))};
+                  }
+                  public static float angle(Player p, Vec3 point) {
+                      float[] n = to(eyes(p), point);
+                      float a = Math.abs(Mth.wrapDegrees(n[0] - p.getYRot()));
+                      float b = Math.abs(n[1] - p.getXRot());
+                      return (float) Math.sqrt(a * a + b * b);
+                  }
+              }
+
+              public static final class Targets {
+                  public static List<LivingEntity> get(double range, boolean players, boolean monsters, boolean animals, boolean others) {
+                      List<LivingEntity> out = new ArrayList<>();
+                      Minecraft m = Minecraft.getInstance();
+                      if (m.level == null || m.player == null) return out;
+                      for (Entity e : m.level.getEntities(m.player, m.player.getBoundingBox().inflate(range + 2))) {
+                          if (!(e instanceof LivingEntity le)) continue;
+                          if (e == m.player || !e.isAlive() || e.isSpectator() || e instanceof ArmorStand) continue;
+                          if (e instanceof Player) { if (!players) continue; }
+                          else if (e instanceof Monster) { if (!monsters) continue; }
+                          else if (e instanceof Animal) { if (!animals) continue; }
+                          else if (!others) continue;
+                          if (m.player.distanceTo(e) > range) continue;
+                          out.add(le);
+                      }
+                      return out;
+                  }
+                  public static boolean visible(Entity e) {
+                      Minecraft m = Minecraft.getInstance();
+                      if (m.level == null || m.player == null) return true;
+                      HitResult r = m.level.clip(new ClipContext(Rot.eyes(m.player), Rot.aim(e, false),
+                              ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, m.player));
+                      return r.getType() == HitResult.Type.MISS;
+                  }
+              }
+
+              public static final class Project {
+                  public static final class P { public double x, y, depth; public boolean ok; }
+                  public static P project(Vec3 world, float pt) {
+                      P o = new P();
+                      Minecraft m = Minecraft.getInstance();
+                      Vec3[] b = Compat.basis(pt);
+                      if (b == null) return o;
+                      Vec3 d = world.subtract(m.gameRenderer.getMainCamera().getPosition());
+                      double depth = d.dot(b[0]);
+                      o.depth = depth;
+                      if (depth <= 0.03) return o;
+                      double tan = Math.tan(Math.toRadians(Compat.fov(pt)) / 2.0);
+                      double sw = m.getWindow().getGuiScaledWidth(), sh = m.getWindow().getGuiScaledHeight();
+                      o.x = sw / 2 + (d.dot(b[1]) / (depth * tan * (sw / sh))) * sw / 2;
+                      o.y = sh / 2 - (d.dot(b[2]) / (depth * tan)) * sh / 2;
+                      o.ok = true;
+                      return o;
+                  }
+              }
+
+              public static final class Aim {
+                  public static float gcd() {
+                      double s = Minecraft.getInstance().options.sensitivity().get(), f = s * 0.6 + 0.2;
+                      return (float) (f * f * f * 8.0 * 0.15);
+                  }
+                  public static float predTicks(boolean auto, double manual) {
+                      return auto ? Mth.clamp(Compat.ping() / 100f + 1f, 0f, 3f) : (float) manual;
+                  }
+                  public static Vec3 predicted(LivingEntity e, float ticks) {
+                      Vec3 p = e.getPosition(1f);
+                      if (ticks <= 0) return p;
+                      Vec3 v = e.getDeltaMovement();
+                      return v.lengthSqr() < 1e-4 ? p : p.add(v.scale(ticks));
+                  }
+                  public static AABB boxAt(LivingEntity e, Vec3 pos) { return e.getBoundingBox().move(pos.subtract(e.position())); }
+                  public static boolean inReach(Player p, AABB bb, double r) { return bb.distanceToSqr(p.getEyePosition()) <= r * r; }
+                  private static boolean clear(Vec3 eye, Vec3 point) {
+                      Minecraft m = Minecraft.getInstance();
+                      HitResult r = m.level.clip(new ClipContext(eye, point, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, m.player));
+                      return r.getType() == HitResult.Type.MISS || r.getLocation().distanceToSqr(eye) >= point.distanceToSqr(eye) - 1e-4;
+                  }
+                  public static Vec3 bestPoint(Player p, AABB bb, double range, int mode, boolean walls) {
+                      Vec3 eye = p.getEyePosition(), c = bb.getCenter();
+                      if (mode == 2) return c;
+                      if (mode == 1) return new Vec3(c.x, bb.maxY - bb.getYsize() * 0.15, c.z);
+                      Vec3 best = null; float bestAng = Float.MAX_VALUE;
+                      double ix = bb.getXsize() * 0.12, iy = bb.getYsize() * 0.10, iz = bb.getZsize() * 0.12;
+                      double[] fx = {0.18, 0.5, 0.82}, fy = {0.20, 0.55, 0.85}, fz = {0.18, 0.5, 0.82};
+                      for (double a : fx) for (double b : fy) for (double d : fz) {
+                          Vec3 pt = new Vec3(bb.minX + ix + (bb.getXsize() - ix * 2) * a,
+                                  bb.minY + iy + (bb.getYsize() - iy * 2) * b,
+                                  bb.minZ + iz + (bb.getZsize() - iz * 2) * d);
+                          if (pt.distanceTo(eye) > range) continue;
+                          float ang = Rot.angle(p, pt);
+                          if (ang >= bestAng) continue;
+                          if (!walls && !clear(eye, pt)) continue;
+                          bestAng = ang; best = pt;
+                          if (ang < 1.5f) return best;
+                      }
+                      return best != null ? best : new Vec3(c.x, bb.maxY - bb.getYsize() * 0.2, c.z);
+                  }
+                  public static boolean wouldHit(Player p, AABB bb, double range) {
+                      Minecraft m = Minecraft.getInstance();
+                      Vec3 eye = p.getEyePosition(), end = eye.add(p.getViewVector(1f).scale(range));
+                      Optional<Vec3> hit = bb.clip(eye, end);
+                      if (hit.isEmpty()) return false;
+                      HitResult block = m.level.clip(new ClipContext(eye, end, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, p));
+                      return block.getType() == HitResult.Type.MISS
+                              || block.getLocation().distanceToSqr(eye) >= hit.get().distanceToSqr(eye);
+                  }
+                  public static void apply(Player p, Vec3 point, float h, float v, float maxDeg, boolean snap) {
+                      float[] n = Rot.to(Rot.eyes(p), point);
+                      float dy = Mth.wrapDegrees(n[0] - p.getYRot()), dp = n[1] - p.getXRot();
+                      float ny = Mth.clamp(dy * h, -maxDeg, maxDeg), np = Mth.clamp(dp * v, -maxDeg, maxDeg);
+                      if (snap) {
+                          float g = Math.max(1e-4f, gcd());
+                          ny = Math.round(ny / g) * g; np = Math.round(np / g) * g;
+                          if (Math.abs(ny) < g && Math.abs(dy) > g * 0.6f) ny = Math.signum(dy) * g;
+                          if (Math.abs(np) < g && Math.abs(dp) > g * 0.6f) np = Math.signum(dp) * g;
+                      }
+                      p.setYRot(p.getYRot() + ny);
+                      p.setXRot(Mth.clamp(p.getXRot() + np, -90f, 90f));
+                  }
+              }
+
+              public static final class Notify {
+                  public static final class Toast {
+                      public final String text; public final long born;
+                      Toast(String t) { text = t; born = System.currentTimeMillis(); }
+                      public float life() { return Math.min(1f, (System.currentTimeMillis() - born) / 2200f); }
+                  }
+                  private static final Deque<Toast> Q = new ArrayDeque<>();
+                  public static void push(String t) { Q.addLast(new Toast(t)); while (Q.size() > 6) Q.removeFirst(); }
+                  public static Deque<Toast> all() { Q.removeIf(t -> t.life() >= 1f); return Q; }
+              }
+          }
+          JAVA
+
+          cat > src/main/java/bro/client/Setting.java <<'JAVA'
+          package bro.client;
+
+          import bro.client.Util.Draw;
+          import java.util.Arrays;
+          import java.util.List;
+
+          public abstract class Setting {
+              public final String name;
+              public float anim;
+              protected Setting(String n) { name = n; }
+              public abstract void reset();
+
+              public static class Bool extends Setting {
+                  private final boolean def; private boolean value;
+                  public Bool(String n, boolean v) { super(n); def = v; value = v; }
+                  public boolean get() { return value; }
+                  public void set(boolean v) { value = v; }
+                  public void toggle() { value = !value; }
+                  public void reset() { value = def; }
+              }
+              public static class Num extends Setting {
+                  private final double def; private double value;
+                  public final double min, max, step;
+                  public Num(String n, double v, double mn, double mx, double st) { super(n); min = mn; max = mx; step = st; def = v; set(v); }
+                  public double get() { return value; }
+                  public float f() { return (float) value; }
+                  public int i() { return (int) Math.round(value); }
+                  public void set(double v) { value = Math.round(Math.max(min, Math.min(max, v)) / step) * step; }
+                  public void ratio(double r) { set(min + (max - min) * Math.max(0, Math.min(1, r))); }
+                  public double ratio() { return max == min ? 0 : (value - min) / (max - min); }
+                  public void reset() { set(def); }
+              }
+              public static class Mode extends Setting {
+                  private final String def; private String value;
+                  public final List<String> options;
+                  public Mode(String n, String v, String... o) { super(n); def = v; value = v; options = Arrays.asList(o); }
+                  public String get() { return value; }
+                  public boolean is(String v) { return value.equalsIgnoreCase(v); }
+                  public void set(String v) { if (options.contains(v)) value = v; }
+                  public void cycle(int d) { int i = (options.indexOf(value) + d) % options.size(); if (i < 0) i += options.size(); value = options.get(i); }
+                  public void reset() { value = def; }
+              }
+              public static class Color extends Setting {
+                  private final int def; private int rgb;
+                  public float h, s, v; public boolean open;
+                  public Color(String n, int c) { super(n); def = c; setRgb(c); }
+                  public int get() { return rgb; }
+                  public void setRgb(int c) { rgb = 0xFF000000 | (c & 0xFFFFFF); float[] a = Draw.toHsv(rgb); h = a[0]; s = a[1]; v = a[2]; }
+                  public void setHsv(float hh, float ss, float vv) { h = hh; s = ss; v = vv; rgb = Draw.hsv(hh, ss, vv); }
+                  public void reset() { setRgb(def); }
+              }
+              public static class Act extends Setting {
+                  public final Runnable run;
+                  public Act(String n, Runnable r) { super(n); run = r; }
+                  public void reset() {}
+              }
+          }
+          JAVA
+
+          cat > src/main/java/bro/client/Module.java <<'JAVA'
+          package bro.client;
+
+          import bro.client.Setting.*;
+          import bro.client.Util.Notify;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.gui.GuiGraphics;
+          import org.slf4j.LoggerFactory;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public abstract class Module {
+              protected static Minecraft mc = Minecraft.getInstance();
+
+              public enum Cat {
+                  COMBAT("Combat"), VISUALS("Visuals"), MOVEMENT("Movement"), PLAYER("Player"), CLIENT("Client");
+                  public final String title;
+                  Cat(String t) { title = t; }
+              }
+
+              public final String name, desc;
+              public final Cat cat;
+              public final List<Setting> settings = new ArrayList<>();
+              public final boolean locked;
+              private boolean enabled;
+              private int key = -1, mouse = -1;
+              public boolean expanded, favorite, broken;
+              public float anim, hoverAnim, expandAnim;
+              public int ticks;
+
+              public Module(String name, String desc, Cat cat, int key) { this(name, desc, cat, key, false); }
+              public Module(String name, String desc, Cat cat, int key, boolean locked) {
+                  this.name = name; this.desc = desc; this.cat = cat; this.key = key; this.locked = locked;
+                  if (locked) enabled = true;
+              }
+
+              public boolean isEnabled() { return enabled; }
+              public int getKey() { return key; }
+              public int getMouse() { return mouse; }
+              public void setKey(int k) { key = k; if (k > 0) mouse = -1; }
+              public void setMouse(int b) { mouse = b; if (b >= 0) key = -1; }
+
+              public void setEnabled(boolean v) {
+                  if (locked || enabled == v) return;
+                  enabled = v; ticks = 0;
+                  try { if (v) onEnable(); else onDisable(); }
+                  catch (Throwable t) { LoggerFactory.getLogger("BroClient").error("{} state hook failed", name, t); }
+                  if (Bro.ccfg != null && Bro.ccfg.notifications.get()) Notify.push(name + (v ? " §aON" : " §cOFF"));
+              }
+              public void toggle() { setEnabled(!enabled); }
+              public void tickInternal() { ticks++; onTick(); }
+              public void reset() { if (!locked) setEnabled(false); key = -1; mouse = -1; broken = false; for (Setting s : settings) s.reset(); }
+
+              public void onEnable() {}
+              public void onDisable() {}
+              public void onTick() {}
+              public void onHud(GuiGraphics g, float pt) {}
+
+              protected Bool bool(String n, boolean v) { var s = new Bool(n, v); settings.add(s); return s; }
+              protected Num num(String n, double v, double a, double b, double st) { var s = new Num(n, v, a, b, st); settings.add(s); return s; }
+              protected Mode mode(String n, String v, String... o) { var s = new Mode(n, v, o); settings.add(s); return s; }
+              protected Color color(String n, int c) { var s = new Color(n, c); settings.add(s); return s; }
+              protected Act act(String n, Runnable r) { var s = new Act(n, r); settings.add(s); return s; }
+
+              public static void crash(Module m, Throwable t) {
+                  try { m.setEnabled(false); } catch (Throwable ignored) {}
+                  m.broken = true;
+                  LoggerFactory.getLogger("BroClient").error("Module {} crashed and was disabled", m.name, t);
+                  Notify.push(m.name + " §cупал, выключен");
+              }
+
+              public static final class Registry {
+                  private final List<Module> list = new ArrayList<>();
+                  public void add(Module... ms) { for (Module m : ms) list.add(m); }
+                  public List<Module> all() { return list; }
+                  public List<Module> by(Cat c) { return list.stream().filter(m -> m.cat == c).toList(); }
+                  public Module find(String n) { return list.stream().filter(m -> m.name.equalsIgnoreCase(n)).findFirst().orElse(null); }
+                  public void tick() {
+                      for (Module m : list) {
+                          if (!m.isEnabled()) continue;
+                          try { m.tickInternal(); } catch (Throwable t) { crash(m, t); }
+                      }
+                  }
+                  public void hud(GuiGraphics g, float pt) {
+                      for (Module m : list) {
+                          if (!m.isEnabled()) continue;
+                          try { m.onHud(g, pt); } catch (Throwable t) { crash(m, t); }
+                      }
+                  }
+              }
+          }
+          JAVA
+
+          cat > src/main/java/bro/client/Mods.java <<'JAVA'
+          package bro.client;
+
+          import bro.client.Module.Cat;
+          import bro.client.Setting.*;
+          import bro.client.Util.*;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.core.component.DataComponents;
+          import net.minecraft.world.InteractionHand;
+          import net.minecraft.world.effect.MobEffectInstance;
+          import net.minecraft.world.effect.MobEffects;
+          import net.minecraft.world.entity.LivingEntity;
+          import net.minecraft.world.entity.monster.Monster;
+          import net.minecraft.world.entity.player.Inventory;
+          import net.minecraft.world.entity.player.Player;
+          import net.minecraft.world.inventory.ClickType;
+          import net.minecraft.world.item.ItemStack;
+          import net.minecraft.world.item.Items;
+          import net.minecraft.world.phys.AABB;
+          import net.minecraft.world.phys.EntityHitResult;
+          import net.minecraft.world.phys.Vec3;
+          import org.lwjgl.glfw.GLFW;
+          import org.slf4j.LoggerFactory;
+
+          import java.util.ArrayList;
+          import java.util.Comparator;
+          import java.util.List;
+
+          public final class Mods {
+              public static KillAura killAura;
+
+              public static Module[] create() {
+                  killAura = new KillAura();
+                  return new Module[]{killAura, new AimAssist(), new TriggerBot(),
+                          new Esp(), new Hud(), new Fullbright(), new Zoom(),
+                          new Sprint(), new Fly(), new Speed(),
+                          new AutoRespawn(), new AutoEat(), new AutoTotem()};
+              }
+
+              public static class KillAura extends Module {
+                  final Num cps = num("CPS", 9, 1, 20, 1);
+                  final Num reach = num("Reach", 3.0, 2, 5, 0.05);
+                  final Bool autoReach = bool("Vanilla reach", true);
+                  final Num rotSpeed = num("Rot speed", 0.5, 0.05, 1, 0.05);
+                  final Num maxDeg = num("Max deg/tick", 45, 5, 180, 1);
+                  final Bool gcd = bool("GCD snap", true);
+                  final Bool rotate = bool("Rotate", true);
+                  final Bool validate = bool("Validate hit", true);
+                  final Bool cooldown = bool("Vanilla cooldown", true);
+                  final Bool iframes = bool("Skip i-frames", true);
+                  final Bool crits = bool("Crits only", false);
+                  final Bool walls = bool("Through walls", false);
+                  final Bool swing = bool("Swing", true);
+                  final Bool players = bool("Players", true);
+                  final Bool monsters = bool("Monsters", false);
+                  final Bool animals = bool("Animals", false);
+                  final Bool allies = bool("Skip allies", true);
+                  final Num switchDelay = num("Switch delay", 3, 0, 20, 1);
+                  final Bool autoPred = bool("Auto prediction", true);
+                  final Num pred = num("Prediction", 1, 0, 4, 0.25);
+                  final Mode aim = mode("Aim point", "Closest", "Closest", "Head", "Body");
+                  final Mode priority = mode("Priority", "Smart", "Smart", "Distance", "Health", "Angle");
+                  public LivingEntity target;
+                  int atkCd, swCd;
+
+                  public KillAura() { super("KillAura", "Точная атака с проверкой попадания", Cat.COMBAT, -1); }
+
+                  double range() { return autoReach.get() ? Math.min(reach.get(), Compat.reach(mc.player)) : reach.get(); }
+
+                  @Override public void onTick() {
+                      if (atkCd > 0) atkCd--;
+                      if (swCd > 0) swCd--;
+                      double r = range();
+                      List<LivingEntity> l = Targets.get(r + 1.5, players.get(), monsters.get(), animals.get(), false);
+                      if (allies.get()) l.removeIf(e -> mc.player.isAlliedTo(e));
+                      if (!walls.get()) l.removeIf(e -> !Targets.visible(e));
+                      if (l.isEmpty()) { target = null; return; }
+                      double wa = priority.is("Angle") ? 3 : priority.is("Smart") ? 1.2 : 0;
+                      double wd = priority.is("Distance") ? 5 : priority.is("Smart") ? 1 : 0;
+                      double wh = priority.is("Health") ? 20 : priority.is("Smart") ? 4 : 0;
+                      LivingEntity best = null; double bs = Double.MAX_VALUE;
+                      for (LivingEntity e : l) {
+                          double s = Rot.angle(mc.player, Rot.aim(e, false)) * wa + mc.player.distanceTo(e) * wd
+                                  + (e.getHealth() / Math.max(1f, e.getMaxHealth())) * wh;
+                          if (e.isInvisible()) s += 120;
+                          if (e == target) s -= 25;
+                          if (s < bs) { bs = s; best = e; }
+                      }
+                      if (best == null) { target = null; return; }
+                      if (best != target && (target == null || swCd == 0)) { target = best; swCd = switchDelay.i(); }
+                      if (target == null || !target.isAlive()) target = best;
+                      Vec3 pp = Aim.predicted(target, Aim.predTicks(autoPred.get(), pred.get()));
+                      AABB bb = Aim.boxAt(target, pp);
+                      if (!Aim.inReach(mc.player, bb, r)) return;
+                      int mode = aim.is("Head") ? 1 : aim.is("Body") ? 2 : 0;
+                      Vec3 point = Aim.bestPoint(mc.player, bb, r, mode, walls.get());
+                      if (rotate.get()) Aim.apply(mc.player, point, rotSpeed.f(), rotSpeed.f(), maxDeg.f(), gcd.get());
+                      if (atkCd > 0) return;
+                      if (cooldown.get() && mc.player.getAttackStrengthScale(0f) < 1f) return;
+                      if (iframes.get() && Compat.invuln(target) > 10) return;
+                      if (crits.get() && (mc.player.onGround() || mc.player.getDeltaMovement().y >= 0 || mc.player.isInWater())) return;
+                      if (validate.get() && !Aim.wouldHit(mc.player, bb, r)) return;
+                      mc.gameMode.attack(mc.player, target);
+                      if (swing.get()) mc.player.swing(InteractionHand.MAIN_HAND);
+                      atkCd = Math.max(1, (int) Math.round(20.0 / cps.get()));
+                  }
+                  @Override public void onDisable() { target = null; atkCd = 0; }
+              }
+
+              public static class AimAssist extends Module {
+                  final Num range = num("Range", 4.5, 2, 8, 0.1);
+                  final Num fov = num("FOV", 55, 5, 180, 1);
+                  final Num speed = num("Speed", 0.22, 0.01, 1, 0.01);
+                  final Num vertical = num("Vertical", 0.16, 0, 1, 0.01);
+                  final Num maxDeg = num("Max deg/tick", 12, 1, 60, 1);
+                  final Num human = num("Humanize", 0.12, 0, 0.6, 0.01);
+                  final Bool gcd = bool("GCD snap", true);
+                  final Mode trigger = mode("Active", "Attacking", "Attacking", "Always", "Using");
+                  final Bool players = bool("Players", true);
+                  final Bool monsters = bool("Monsters", false);
+                  final Bool visible = bool("Visible only", true);
+                  final Mode aim = mode("Aim point", "Head", "Head", "Closest", "Body");
+                  public AimAssist() { super("AimAssist", "Плавно доводит прицел до цели", Cat.COMBAT, -1); }
+                  @Override public void onTick() {
+                      if (mc.currentScreen != null) return;
+                      if (trigger.is("Attacking") && !mc.options.keyAttack.isDown()) return;
+                      if (trigger.is("Using") && !mc.options.keyUse.isDown()) return;
+                      LivingEntity best = null; float ba = fov.f();
+                      for (LivingEntity e : Targets.get(range.get(), players.get(), monsters.get(), false, false)) {
+                          if (visible.get() && !Targets.visible(e)) continue;
+                          float a = Rot.angle(mc.player, Rot.aim(e, aim.is("Head")));
+                          if (a < ba) { ba = a; best = e; }
+                      }
+                      if (best == null) return;
+                      AABB bb = Aim.boxAt(best, Aim.predicted(best, 1));
+                      int mode = aim.is("Head") ? 1 : aim.is("Body") ? 2 : 0;
+                      float h = speed.f() * (1f + (float) ((Math.random() - 0.5) * human.get()));
+                      float v = vertical.f() * (1f + (float) ((Math.random() - 0.5) * human.get()));
+                      Aim.apply(mc.player, Aim.bestPoint(mc.player, bb, range.get(), mode, !visible.get()),
+                              Math.max(0.01f, h), Math.max(0f, v), maxDeg.f(), gcd.get());
+                  }
+              }
+
+              public static class TriggerBot extends Module {
+                  final Num cps = num("CPS", 10, 1, 20, 1);
+                  final Num jitter = num("Jitter ticks", 0.5, 0, 4, 0.25);
+                  final Bool players = bool("Players", true);
+                  final Bool monsters = bool("Monsters", true);
+                  final Bool cooldown = bool("Vanilla cooldown", true);
+                  final Bool iframes = bool("Skip i-frames", true);
+                  final Bool validate = bool("Validate hit", true);
+                  int cd;
+                  public TriggerBot() { super("TriggerBot", "Бьёт, когда прицел реально на цели", Cat.COMBAT, -1); }
+                  @Override public void onTick() {
+                      if (cd > 0) cd--;
+                      if (mc.currentScreen != null || cd > 0) return;
+                      if (!(mc.hitResult instanceof EntityHitResult ehr)) return;
+                      if (!(ehr.getEntity() instanceof LivingEntity le) || !le.isAlive() || le.isSpectator()) return;
+                      if (le instanceof Player && !players.get()) return;
+                      if (le instanceof Monster && !monsters.get()) return;
+                      double r = Math.min(4.0, Compat.reach(mc.player));
+                      if (mc.player.distanceTo(le) > r + 1) return;
+                      if (cooldown.get() && mc.player.getAttackStrengthScale(0f) < 1f) return;
+                      if (iframes.get() && Compat.invuln(le) > 10) return;
+                      if (validate.get() && !Aim.wouldHit(mc.player, le.getBoundingBox(), r)) return;
+                      mc.gameMode.attack(mc.player, le);
+                      mc.player.swing(InteractionHand.MAIN_HAND);
+                      cd = Math.max(1, (int) Math.round(20.0 / cps.get() + Math.random() * jitter.get()));
+                  }
+              }
+
+              public static class Esp extends Module {
+                  final Num range = num("Range", 64, 8, 160, 1);
+                  final Bool players = bool("Players", true);
+                  final Bool monsters = bool("Monsters", true);
+                  final Bool animals = bool("Animals", false);
+                  final Bool others = bool("Others", false);
+                  final Mode style = mode("Style", "Corner", "Corner", "Full", "Bracket");
+                  final Bool health = bool("Health bar", true);
+                  final Bool names = bool("Names", true);
+                  final Bool distance = bool("Distance", true);
+                  final Bool tracers = bool("Tracers", false);
+                  final Bool visibleOnly = bool("Visible only", false);
+                  final Bool dimHidden = bool("Dim hidden", true);
+                  final Color col = color("Color", 0xFFFF4D6D);
+                  record Entry(LivingEntity e, boolean vis) {}
+                  List<Entry> cache = List.of();
+
+                  public Esp() { super("ESP", "Боксы, хп и трейсеры", Cat.VISUALS, -1); }
+
+                  @Override public void onTick() {
+                      List<Entry> l = new ArrayList<>();
+                      for (LivingEntity e : Targets.get(range.get(), players.get(), monsters.get(), animals.get(), others.get())) {
+                          boolean vis = Targets.visible(e);
+                          if (visibleOnly.get() && !vis) continue;
+                          l.add(new Entry(e, vis));
+                      }
+                      cache = l;
+                  }
+                  @Override public void onDisable() { cache = List.of(); }
+
+                  @Override public void onHud(GuiGraphics g, float pt) {
+                      int sw = mc.getWindow().getGuiScaledWidth(), sh = mc.getWindow().getGuiScaledHeight();
+                      for (Entry en : cache) {
+                          LivingEntity e = en.e();
+                          if (!e.isAlive()) continue;
+                          AABB bb = e.getBoundingBox();
+                          double x1 = 1e9, y1 = 1e9, x2 = -1e9, y2 = -1e9; boolean ok = true;
+                          for (int i = 0; i < 8; i++) {
+                              Project.P p = Project.project(new Vec3((i & 1) == 0 ? bb.minX : bb.maxX,
+                                      (i & 2) == 0 ? bb.minY : bb.maxY, (i & 4) == 0 ? bb.minZ : bb.maxZ), pt);
+                              if (!p.ok) { ok = false; break; }
+                              x1 = Math.min(x1, p.x); y1 = Math.min(y1, p.y);
+                              x2 = Math.max(x2, p.x); y2 = Math.max(y2, p.y);
+                          }
+                          if (!ok || x2 < -20 || x1 > sw + 20 || y2 < -20 || y1 > sh + 20) continue;
+                          float fade = dimHidden.get() && !en.vis() ? 0.45f : 1f;
+                          int base = e instanceof Player ? col.get() : healthColor(e);
+                          int c = Anim.alpha(base, fade);
+                          int a = (int) x1, b = (int) y1, d = (int) x2, f = (int) y2;
+                          int bw = Math.max(2, d - a), bh = Math.max(2, f - b);
+                          if (style.is("Full")) {
+                              Draw.rect(g, a, b, bw, 1, c); Draw.rect(g, a, f - 1, bw, 1, c);
+                              Draw.rect(g, a, b, 1, bh, c); Draw.rect(g, d - 1, b, 1, bh, c);
+                          } else {
+                              int k = Math.max(2, Math.min(bw, bh) / (style.is("Bracket") ? 3 : 4));
+                              Draw.rect(g, a, b, k, 1, c); Draw.rect(g, d - k, b, k, 1, c);
+                              Draw.rect(g, a, f - 1, k, 1, c); Draw.rect(g, d - k, f - 1, k, 1, c);
+                              Draw.rect(g, a, b, 1, k, c); Draw.rect(g, a, f - k, 1, k, c);
+                              Draw.rect(g, d - 1, b, 1, k, c); Draw.rect(g, d - 1, f - k, 1, k, c);
+                          }
+                          if (health.get()) {
+                              float r = Anim.clamp(e.getHealth() / Math.max(1f, e.getMaxHealth()));
+                              Draw.rect(g, a - 4, b - 1, 2, bh + 2, 0xC0000000);
+                              Draw.rect(g, a - 4, (int) (f - bh * r), 2, Math.max(1, (int) (bh * r)),
+                                      Anim.alpha(r > 0.5f ? 0xFF4BE86A : r > 0.25f ? 0xFFE8C34B : 0xFFE84B4B, fade));
+                          }
+                          if (names.get()) {
+                              String n = e.getName().getString() + (distance.get() ? " §7" + (int) mc.player.distanceTo(e) + "m" : "");
+                              int tw = mc.font.width(n), tx = (a + d) / 2 - tw / 2;
+                              Draw.rect(g, tx - 2, b - 12, tw + 4, 11, Anim.alpha(0x000000, 0.6f * fade));
+                              Draw.text(g, mc.font, n, tx, b - 11, Anim.alpha(0xFFFFFF, fade));
+                          }
+                          if (tracers.get()) {
+                              Project.P p = Project.project(new Vec3(e.getX(), bb.minY, e.getZ()), pt);
+                              if (p.ok) {
+                                  int steps = Math.max(1, Math.max(Math.abs((int) p.x - sw / 2), Math.abs((int) p.y - sh)));
+                                  for (int i = 0; i <= steps; i += 2) {
+                                      int xx = sw / 2 + ((int) p.x - sw / 2) * i / steps;
+                                      int yy = sh + ((int) p.y - sh) * i / steps;
+                                      Draw.rect(g, xx, yy, 1, 1, c);
+                                  }
+                              }
+                          }
+                      }
+                  }
+                  private int healthColor(LivingEntity e) {
+                      float r = Anim.clamp(e.getHealth() / Math.max(1f, e.getMaxHealth()));
+                      return 0xFF000000 | ((int) ((1 - r) * 220) << 16) | ((int) (r * 220) << 8) | 0x40;
+                  }
+              }
+
+              public static class Hud extends Module {
+                  final Bool watermark = bool("Watermark", true);
+                  final Bool arrayList = bool("ArrayList", true);
+                  final Bool info = bool("Info", true);
+                  final Bool targetHud = bool("TargetHUD", true);
+                  final Bool toasts = bool("Toasts", true);
+                  public Hud() { super("HUD", "Информация на экране", Cat.VISUALS, -1); }
+                  @Override public void onHud(GuiGraphics g, float pt) {
+                      var f = mc.font; int acc = Bro.accent();
+                      int sw = mc.getWindow().getGuiScaledWidth(), sh = mc.getWindow().getGuiScaledHeight();
+                      if (watermark.get()) {
+                          int w = f.width("BroClient") + 12;
+                          Draw.round(g, 4, 4, w, 13, 3, 0xB00D0D14);
+                          Draw.rect(g, 4, 6, 2, 9, acc);
+                          Draw.text(g, f, "BroClient", 10, 6, acc);
+                      }
+                      if (arrayList.get()) {
+                          List<Module> on = new ArrayList<>(Bro.modules.all().stream().filter(m -> m.isEnabled() && !m.locked).toList());
+                          on.sort(Comparator.comparingInt((Module m) -> f.width(m.name)).reversed());
+                          int y = 4;
+                          for (Module m : on) {
+                              int tw = f.width(m.name);
+                              Draw.rect(g, sw - tw - 9, y, sw, y + 11, 0xB00D0D14);
+                              Draw.rect(g, sw - 2, y, 2, 11, acc);
+                              Draw.text(g, f, m.name, sw - tw - 5, y + 1, acc);
+                              y += 11;
+                          }
+                      }
+                      if (info.get()) {
+                          Draw.text(g, f, String.format("§7XYZ §f%.1f %.1f %.1f", mc.player.getX(), mc.player.getY(), mc.player.getZ()), 5, sh - 12, 0xFFDDDDDD);
+                          Draw.text(g, f, "§7fps §f" + Minecraft.getFps() + " §7ping §f" + Compat.ping(), 5, sh - 23, 0xFFAAAAAA);
+                      }
+                      if (targetHud.get() && killAura != null && killAura.target != null) {
+                          var t = killAura.target;
+                          int w = 112, x = sw / 2 - w / 2, y = sh / 2 + 26;
+                          Draw.round(g, x, y, w, 30, 4, 0xC00D0D14);
+                          Draw.rect(g, x + 4, y, w - 8, 1, acc);
+                          Draw.text(g, f, t.getName().getString(), x + 6, y + 5, 0xFFFFFFFF);
+                          float r = Anim.clamp(t.getHealth() / Math.max(1f, t.getMaxHealth()));
+                          Draw.rect(g, x + 6, y + 17, w - 12, 3, 0xFF2A2A36);
+                          Draw.rect(g, x + 6, y + 17, (int) ((w - 12) * r), 3, acc);
+                          Draw.text(g, f, String.format("%.1f hp  %dm", t.getHealth(), (int) mc.player.distanceTo(t)), x + 6, y + 23, 0xFFB8B8C8);
+                      }
+                      if (toasts.get()) {
+                          int y = sh - 20;
+                          for (Notify.Toast t : Notify.all()) {
+                              float l = t.life();
+                              float a = l < 0.1f ? l / 0.1f : l > 0.8f ? (1 - l) / 0.2f : 1f;
+                              int w = f.width(t.text) + 14;
+                              int slide = (int) ((1 - Anim.clamp(l / 0.12f)) * w);
+                              Draw.round(g, sw - w - 6 + slide, y, w, 13, 3, Anim.alpha(0x0D0D14, a * 0.85f));
+                              Draw.rect(g, sw - 8 + slide, y + 2, 2, 9, Anim.alpha(acc, a));
+                              Draw.text(g, f, t.text, sw - w + slide, y + 3, Anim.alpha(0xFFFFFF, a));
+                              y -= 15;
+                          }
+                      }
+                  }
+              }
+
+              public static class Fullbright extends Module {
+                  public Fullbright() { super("Fullbright", "Видно в темноте", Cat.VISUALS, -1); }
+                  @Override public void onTick() { mc.player.addEffect(new MobEffectInstance(MobEffects.NIGHT_VISION, 400, 0, false, false, false)); }
+                  @Override public void onDisable() { if (mc.player != null) mc.player.removeEffect(MobEffects.NIGHT_VISION); }
+              }
+
+              public static class Zoom extends Module {
+                  final Num fov = num("FOV", 25, 5, 70, 1);
+                  int old = -1;
+                  public Zoom() { super("Zoom", "Приближение по клавише", Cat.VISUALS, GLFW.GLFW_KEY_C); }
+                  @Override public void onEnable() { old = mc.options.fov().get(); mc.options.fov().set(fov.i()); }
+                  @Override public void onDisable() { if (old > 0) mc.options.fov().set(old); old = -1; }
+              }
+
+              public static class Sprint extends Module {
+                  public Sprint() { super("Sprint", "Всегда спринт", Cat.MOVEMENT, -1); }
+                  @Override public void onTick() {
+                      if (mc.options.keyUp.isDown() && !mc.player.isInWater() && mc.player.getFoodData().getFoodLevel() > 6) mc.player.setSprinting(true);
+                  }
+              }
+
+              public static class Fly extends Module {
+                  final Num speed = num("Speed", 0.9, 0.1, 5, 0.05);
+                  public Fly() { super("Fly", "Ванильный полёт без байпаса", Cat.MOVEMENT, -1); }
+                  @Override public void onTick() {
+                      mc.player.getAbilities().flying = false;
+                      double sp = speed.get();
+                      float yaw = (float) Math.toRadians(mc.player.getYRot());
+                      double f = (mc.options.keyUp.isDown() ? 1 : 0) - (mc.options.keyDown.isDown() ? 1 : 0);
+                      double s = (mc.options.keyLeft.isDown() ? 1 : 0) - (mc.options.keyRight.isDown() ? 1 : 0);
+                      double mx = -Math.sin(yaw) * f + Math.cos(yaw) * s, mz = Math.cos(yaw) * f + Math.sin(yaw) * s;
+                      double len = Math.sqrt(mx * mx + mz * mz);
+                      if (len > 0) { mx = mx / len * sp; mz = mz / len * sp; }
+                      double my = mc.options.keyJump.isDown() ? sp : mc.options.keyShift.isDown() ? -sp : 0;
+                      mc.player.setDeltaMovement(mx, my, mz);
+                      mc.player.fallDistance = 0;
+                      mc.player.setOnGround(false);
+                  }
+              }
+
+              public static class Speed extends Module {
+                  final Num factor = num("Factor", 1.25, 1, 3, 0.05);
+                  final Bool groundOnly = bool("Ground only", true);
+                  public Speed() { super("Speed", "Ускорение движения", Cat.MOVEMENT, -1); }
+                  @Override public void onTick() {
+                      if (groundOnly.get() && !mc.player.onGround()) return;
+                      Vec3 v = mc.player.getDeltaMovement();
+                      if (Math.abs(v.x) < 0.01 && Math.abs(v.z) < 0.01) return;
+                      mc.player.setDeltaMovement(v.x * factor.get(), v.y, v.z * factor.get());
+                  }
+              }
+
+              public static class AutoRespawn extends Module {
+                  public AutoRespawn() { super("AutoRespawn", "Мгновенный респавн", Cat.PLAYER, -1); }
+                  @Override public void onTick() { if (mc.player.isDeadOrDying()) { mc.player.respawn(); mc.setScreen(null); } }
+              }
+
+              public static class AutoEat extends Module {
+                  final Num hunger = num("Hunger below", 14, 1, 19, 1);
+                  boolean eating;
+                  public AutoEat() { super("AutoEat", "Ест из хотбара при голоде", Cat.PLAYER, -1); }
+                  @Override public void onTick() {
+                      if (mc.player.getFoodData().getFoodLevel() > hunger.get()) { stop(); return; }
+                      Inventory inv = mc.player.getInventory();
+                      int slot = -1;
+                      for (int i = 0; i < 9; i++) { ItemStack st = inv.getItem(i); if (st.get(DataComponents.FOOD) != null) { slot = i; break; } }
+                      if (slot == -1) { stop(); return; }
+                      Compat.select(inv, slot);
+                      mc.options.keyUse.setDown(true);
+                      eating = true;
+                  }
+                  void stop() { if (eating) { mc.options.keyUse.setDown(false); eating = false; } }
+                  @Override public void onDisable() { stop(); }
+              }
+
+              public static class AutoTotem extends Module {
+                  final Num delay = num("Delay ticks", 4, 1, 20, 1);
+                  int cd;
+                  public AutoTotem() { super("AutoTotem", "Кладёт тотем в оффхенд", Cat.PLAYER, -1); }
+                  @Override public void onTick() {
+                      if (mc.gameMode == null) return;
+                      if (mc.player.getOffhandItem().is(Items.TOTEM_OF_UNDYING)) return;
+                      if (cd-- > 0) return;
+                      Inventory inv = mc.player.getInventory();
+                      int found = -1;
+                      for (int i = 0; i < 36; i++) if (inv.getItem(i).is(Items.TOTEM_OF_UNDYING)) { found = i; break; }
+                      if (found < 0) return;
+                      int slot = found < 9 ? 36 + found : found;
+                      int id = mc.player.inventoryMenu.containerId;
+                      mc.gameMode.handleInventoryMouseClick(id, slot, 0, ClickType.PICKUP, mc.player);
+                      mc.gameMode.handleInventoryMouseClick(id, 45, 0, ClickType.PICKUP, mc.player);
+                      mc.gameMode.handleInventoryMouseClick(id, slot, 0, ClickType.PICKUP, mc.player);
+                      cd = delay.i();
+                  }
+              }
+
+              public static class ClientCfg extends Module {
+                  public final Color accent = color("Accent", 0xFF7A5CFF);
+                  public final Num uiScale = num("UI scale", 1.0, 0.7, 1.6, 0.05);
+                  public final Bool animations = bool("Animations", true);
+                  public final Bool shadows = bool("Shadows", true);
+                  public final Bool snap = bool("Snap to grid", false);
+                  public final Bool tooltips = bool("Tooltips", true);
+                  public final Bool notifications = bool("Notifications", true);
+                  public ClientCfg() {
+                      super("Client", "Настройки клиента и интерфейса", Cat.CLIENT, -1, true);
+                      expanded = true;
+                      act("Save config", () -> { Bro.cfg.save(); Notify.push("Конфиг сохранён"); });
+                      act("Reset all", () -> { Bro.cfg.reset(); Notify.push("Конфиг сброшен"); });
+                      act("Panic OFF", () -> {
+                          for (Module m : Bro.modules.all()) if (!m.locked) m.setEnabled(false);
+                          Bro.cfg.save(); Notify.push("Все модули выключены");
+                      });
+                      act("Diagnostics", () -> {
+                          var log = LoggerFactory.getLogger("BroClient");
+                          log.info("=== BroClient diagnostics ===");
+                          for (String s : Compat.report()) log.info(s);
+                          log.info("ping={} reach={}", Compat.ping(), mc.player != null ? Compat.reach(mc.player) : -1);
+                          Notify.push("Отчёт в latest.log");
+                      });
+                  }
+              }
+          }
+          JAVA
+
+          cat > src/main/java/bro/client/Bro.java <<'JAVA'
+          package bro.client;
+
+          import bro.client.Util.Anim;
+          import com.google.gson.*;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.gui.GuiGraphics;
+          import org.lwjgl.glfw.GLFW;
+
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.HashSet;
+          import java.util.Set;
+
+          public final class Bro {
+              public static Module.Registry modules;
+              public static Mods.ClientCfg ccfg;
+              public static Config cfg;
+              public static Gui gui;
+              private static boolean ready, loaded;
+              private static final Set<Integer> HELD = new HashSet<>();
+
+              public static void init() {
+                  if (ready) return;
+                  ready = true;
+                  modules = new Module.Registry();
+                  ccfg = new Mods.ClientCfg();
+                  modules.add(Mods.create());
+                  modules.add(ccfg);
+                  cfg = new Config();
+                  gui = new Gui();
+              }
+
+              public static int accent() { return ccfg == null ? 0xFF7A5CFF : ccfg.accent.get(); }
+
+              private static void refresh(Minecraft mc) {
+                  Module.mc = mc;
+                  Util.mc = mc;
+              }
+
+              private static boolean pressed(long w, int key) {
+                  boolean now = GLFW.glfwGetKey(w, key) == GLFW.GLFW_PRESS;
+                  boolean was = HELD.contains(key);
+                  if (now) HELD.add(key); else HELD.remove(key);
+                  return now && !was;
+              }
+
+              public static void tick(Minecraft mc) {
+                  init();
+                  refresh(mc);
+                  if (!loaded && mc.options != null) {
+                      loaded = true;
+                      boolean firstRun = !Files.exists(cfg.path());
+                      cfg.load();
+                      if (firstRun) {
+                          Module h = modules.find("HUD");
+                          if (h != null) h.setEnabled(true);
+                          cfg.save();
+                      }
+                  }
+                  long w = mc.getWindow().getHandle();
+                  boolean open = pressed(w, GLFW.GLFW_KEY_RIGHT_SHIFT);
+                  if (open && mc.currentScreen == null && loaded) mc.setScreen(gui);
+                  for (Module m : modules.all()) {
+                      if (m.locked) continue;
+                      if (m.getKey() > 0) {
+                          boolean jp = pressed(w, m.getKey());
+                          if (jp && mc.currentScreen == null) { m.toggle(); cfg.save(); }
+                      }
+                      int mb = m.getMouse();
+                      if (mb >= 0) {
+                          int token = -100 - mb;
+                          boolean down = GLFW.glfwGetMouseButton(w, mb) == GLFW.GLFW_PRESS;
+                          boolean was = HELD.contains(token);
+                          if (down) HELD.add(token); else HELD.remove(token);
+                          if (down && !was && mc.currentScreen == null) { m.toggle(); cfg.save(); }
+                      }
+                  }
+                  if (mc.player != null && mc.level != null) modules.tick();
+              }
+
+              public static void hud(GuiGraphics g, float pt) {
+                  if (!ready) return;
+                  Minecraft mc = Minecraft.getInstance();
+                  refresh(mc);
+                  Anim.frame();
+                  Anim.enabled = ccfg.animations.get();
+                  if (mc.options == null || mc.options.hideGui || mc.player == null) return;
+                  modules.hud(g, pt);
+              }
+
+              public static final class Config {
+                  private final Gson gson = new GsonBuilder().setPrettyPrinting().create();
+                  public Path path() {
+                      return Minecraft.getInstance().gameDirectory.toPath().resolve("config").resolve("broclient").resolve("default.json");
+                  }
+                  public void save() {
+                      try {
+                          JsonObject root = new JsonObject();
+                          for (Module m : modules.all()) {
+                              JsonObject o = new JsonObject();
+                              o.addProperty("enabled", m.isEnabled());
+                              o.addProperty("key", m.getKey());
+                              o.addProperty("mouse", m.getMouse());
+                              o.addProperty("fav", m.favorite);
+                              JsonObject s = new JsonObject();
+                              for (Setting st : m.settings) {
+                                  if (st instanceof Setting.Bool b) s.addProperty(st.name, b.get());
+                                  else if (st instanceof Setting.Num n) s.addProperty(st.name, n.get());
+                                  else if (st instanceof Setting.Mode md) s.addProperty(st.name, md.get());
+                                  else if (st instanceof Setting.Color c) s.addProperty(st.name, c.get());
+                              }
+                              o.add("settings", s);
+                              root.add(m.name, o);
+                          }
+                          Files.createDirectories(path().getParent());
+                          Files.writeString(path(), gson.toJson(root));
+                      } catch (Exception e) { e.printStackTrace(); }
+                  }
+                  public void load() {
+                      try {
+                          if (!Files.exists(path())) return;
+                          JsonObject root = JsonParser.parseString(Files.readString(path())).getAsJsonObject();
+                          for (Module m : modules.all()) {
+                              if (!root.has(m.name)) continue;
+                              JsonObject o = root.getAsJsonObject(m.name);
+                              if (o.has("key")) m.setKey(o.get("key").getAsInt());
+                              if (o.has("mouse")) m.setMouse(o.get("mouse").getAsInt());
+                              if (o.has("fav")) m.favorite = o.get("fav").getAsBoolean();
+                              if (o.has("settings")) {
+                                  JsonObject s = o.getAsJsonObject("settings");
+                                  for (Setting st : m.settings) {
+                                      if (!s.has(st.name)) continue;
+                                      if (st instanceof Setting.Bool b) b.set(s.get(st.name).getAsBoolean());
+                                      else if (st instanceof Setting.Num n) n.set(s.get(st.name).getAsDouble());
+                                      else if (st instanceof Setting.Mode md) md.set(s.get(st.name).getAsString());
+                                      else if (st instanceof Setting.Color c) c.setRgb(s.get(st.name).getAsInt());
+                                  }
+                              }
+                              if (o.has("enabled") && o.get("enabled").getAsBoolean()) m.setEnabled(true);
+                          }
+                      } catch (Exception e) { e.printStackTrace(); }
+                  }
+                  public void reset() { for (Module m : modules.all()) m.reset(); save(); }
+              }
+          }
+          JAVA
+
+          cat > src/main/java/bro/client/Gui.java <<'JAVA'
+          package bro.client;
+
+          import bro.client.Module.Cat;
+          import bro.client.Setting.*;
+          import bro.client.Util.Anim;
+          import bro.client.Util.Draw;
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.client.gui.screens.Screen;
+          import net.minecraft.network.chat.Component;
+          import org.lwjgl.glfw.GLFW;
+
+          import java.util.*;
+
+          public class Gui extends Screen {
+              static final int W = 124, HEAD = 18, ROW = 16, SROW = 14, PICK = 58, MAXBODY = 236, TOP = 28;
+              static final int PANEL = 0xF212121A, HEADER = 0xFF1B1B26, TXT = 0xFFECECF4, DIM = 0xFF8B8B9E, MUTE = 0xFF5C5C70;
+              static final int MODULE = 0, SET = 1, BIND = 2, RESET = 3, PICKER = 4;
+
+              final List<Panel> panels = new ArrayList<>();
+              final Map<Panel, List<Row>> layout = new IdentityHashMap<>();
+              Module listening;
+              Num slider; Panel sliderP;
+              Color picker; int pickMode; Panel pickP;
+              String search = "";
+              Module tip;
+              long lastClick; Setting lastSet;
+              float appear;
+
+              public Gui() { super(Component.literal("BroClient")); }
+
+              static class Panel {
+                  final Cat cat;
+                  float x, y, tx, ty, openAnim = 1f, scroll, scrollT;
+                  boolean open = true, drag; float dx, dy;
+                  Panel(Cat c, float x, float y) { cat = c; this.x = tx = x; this.y = ty = y; }
+              }
+              static class Row {
+                  int type, y, h; Module m; Setting s;
+                  Row(int t, int y, int h, Module m, Setting s) { type = t; this.y = y; this.h = h; this.m = m; this.s = s; }
+              }
+
+              float sc() { return Bro.ccfg.uiScale.f(); }
+              int vw() { return (int) (width / sc()); }
+              int vh() { return (int) (height / sc()); }
+              int acc() { return Bro.accent(); }
+              boolean sh() { return Bro.ccfg.shadows.get(); }
+
+              @Override protected void init() {
+                  if (panels.isEmpty()) {
+                      float x = 12;
+                      for (Cat c : Cat.values()) { Panel p = new Panel(c, x, TOP + 8); p.y = p.ty + 14; panels.add(p); x += W + 8; }
+                  }
+                  appear = 0;
+              }
+
+              boolean match(Module m) {
+                  if (search.isEmpty()) return true;
+                  String q = search.toLowerCase();
+                  return m.name.toLowerCase().contains(q) || m.desc.toLowerCase().contains(q);
+              }
+              List<Module> mods(Panel p) {
+                  List<Module> l = new ArrayList<>(Bro.modules.by(p.cat).stream().filter(this::match).toList());
+                  l.sort(Comparator.comparing((Module m) -> !m.favorite));
+                  return l;
+              }
+              List<Row> build(Panel p) {
+                  List<Row> rows = new ArrayList<>();
+                  int y = 0;
+                  for (Module m : mods(p)) {
+                      rows.add(new Row(MODULE, y, ROW, m, null)); y += ROW;
+                      if (!m.expanded) continue;
+                      for (Setting s : m.settings) {
+                          rows.add(new Row(SET, y, SROW, m, s)); y += SROW;
+                          if (s instanceof Color c && c.open) { rows.add(new Row(PICKER, y, PICK, m, s)); y += PICK; }
+                      }
+                      rows.add(new Row(BIND, y, SROW, m, null)); y += SROW;
+                      rows.add(new Row(RESET, y, SROW, m, null)); y += SROW;
+                  }
+                  layout.put(p, rows);
+                  return rows;
+              }
+              int contentH(Panel p) {
+                  List<Row> r = layout.get(p);
+                  if (r == null) r = build(p);
+                  return r.isEmpty() ? 0 : r.get(r.size() - 1).y + r.get(r.size() - 1).h;
+              }
+              int bodyH(Panel p) { return Math.min(contentH(p), MAXBODY); }
+              void clampScroll(Panel p) {
+                  int max = Math.max(0, contentH(p) - bodyH(p));
+                  p.scrollT = Math.max(0, Math.min(max, p.scrollT));
+                  p.scroll = Math.max(0, Math.min(max, p.scroll));
+              }
+
+              @Override public void renderBackground(GuiGraphics g, int mx, int my, float pt) {}
+
+              @Override public void render(GuiGraphics g, int rawX, int rawY, float pt) {
+                  Anim.frame();
+                  Anim.enabled = Bro.ccfg.animations.get();
+                  appear = Anim.to(appear, 1f, 20f);
+                  float s = sc(); Draw.scale = s;
+                  int mx = (int) (rawX / s), my = (int) (rawY / s);
+                  tip = null;
+                  g.pose().pushPose();
+                  g.pose().scale(s, s, 1f);
+                  Draw.grad(g, 0, 0, vw(), vh(), Anim.alpha(0x05050A, 0.6f * appear), Anim.alpha(0x07070F, 0.7f * appear));
+                  Draw.rect(g, 0, 0, vw(), TOP, Anim.alpha(0x0C0C14, 0.9f * appear));
+                  Draw.rect(g, 0, TOP - 1, vw(), 1, Anim.alpha(acc(), 0.85f * appear));
+                  Draw.text(g, font, "Bro", 10, 10, acc());
+                  Draw.text(g, font, "Client", 10 + font.width("Bro"), 10, TXT);
+                  int sx = 10 + font.width("BroClient") + 14;
+                  Draw.round(g, sx, 7, 150, 14, 4, 0xFF15151F);
+                  String shown = search.isEmpty() ? "поиск модулей..." : search + ((System.currentTimeMillis() / 450) % 2 == 0 ? "_" : "");
+                  Draw.text(g, font, shown, sx + 6, 11, search.isEmpty() ? MUTE : TXT);
+                  int found = (int) Bro.modules.all().stream().filter(this::match).count();
+                  Draw.textR(g, font, found + " найдено", sx + 144, 11, MUTE);
+                  Draw.textR(g, font, "RSHIFT/ESC · ЛКМ вкл · ПКМ настройки · СКМ звезда", vw() - 10, 11, MUTE);
+                  for (Panel p : panels) panel(g, p, mx, my);
+                  if (listening != null) {
+                      String t = "Клавиша или кнопка мыши для " + listening.name + "   (ESC/DEL — снять)";
+                      int w = font.width(t) + 20, x = vw() / 2 - w / 2, y = vh() - 36;
+                      if (sh()) Draw.shadow(g, x, y, w, 18, 5);
+                      Draw.round(g, x, y, w, 18, 5, 0xF014141E);
+                      Draw.rect(g, x + 4, y, w - 8, 1, acc());
+                      Draw.textC(g, font, t, vw() / 2, y + 5, TXT);
+                  } else if (tip != null && Bro.ccfg.tooltips.get()) {
+                      String d = tip.desc + (tip.broken ? "  §c(был краш)" : "");
+                      int w = font.width(d) + 14;
+                      int x = Math.min(mx + 12, vw() - w - 6), y = Math.min(my + 14, vh() - 20);
+                      if (sh()) Draw.shadow(g, x, y, w, 16, 4);
+                      Draw.round(g, x, y, w, 16, 4, 0xF4181822);
+                      Draw.rect(g, x, y + 3, 1, 10, acc());
+                      Draw.text(g, font, d, x + 8, y + 4, 0xFFC8C8D8);
+                  }
+                  g.pose().popPose();
+              }
+
+              void panel(GuiGraphics g, Panel p, int mx, int my) {
+                  p.x = Anim.to(p.x, p.tx, 26f); p.y = Anim.to(p.y, p.ty, 26f);
+                  p.openAnim = Anim.to(p.openAnim, p.open);
+                  clampScroll(p);
+                  p.scroll = Anim.to(p.scroll, p.scrollT, 22f);
+                  List<Row> rows = build(p);
+                  int x = (int) p.x, y = (int) p.y;
+                  int bh = (int) (bodyH(p) * p.openAnim), total = HEAD + bh;
+                  if (sh()) Draw.shadow(g, x, y, W, total, 6);
+                  Draw.round(g, x, y, W, total, 6, PANEL);
+                  Draw.round(g, x, y, W, HEAD, 6, HEADER);
+                  Draw.rect(g, x, y + HEAD - 6, W, 6, HEADER);
+                  Draw.grad(g, x + 1, y, W - 2, 2, Anim.alpha(acc(), 0.95f), Anim.alpha(acc(), 0.15f));
+                  Draw.text(g, font, p.cat.title, x + 9, y + 5, acc());
+                  Draw.round(g, x + W - 30, y + 4, 14, 10, 3, 0xFF23232F);
+                  Draw.textC(g, font, String.valueOf(mods(p).size()), x + W - 23, y + 5, MUTE);
+                  Draw.text(g, font, p.open ? "-" : "+", x + W - 12, y + 5, DIM);
+                  if (bh < 2) return;
+                  int top = y + HEAD;
+                  Draw.scissor(g, x, top, W, bh);
+                  g.pose().pushPose();
+                  g.pose().translate(0, -p.scroll, 0);
+                  for (Row r : rows) {
+                      int ry = top + r.y;
+                      if (ry + r.h < top + p.scroll - 4 || ry > top + p.scroll + bh + 4) continue;
+                      boolean hov = mx >= x && mx <= x + W && my + p.scroll >= ry && my + p.scroll < ry + r.h;
+                      if (r.type == MODULE) {
+                          Module m = r.m;
+                          m.anim = Anim.to(m.anim, m.isEnabled());
+                          m.hoverAnim = Anim.to(m.hoverAnim, hov);
+                          m.expandAnim = Anim.to(m.expandAnim, m.expanded);
+                          if (hov) tip = m;
+                          if (m.hoverAnim > 0.01f) Draw.rect(g, x + 2, ry, W - 4, ROW, Anim.alpha(0xFFFFFF, m.hoverAnim * 0.05f));
+                          if (m.anim > 0.01f) {
+                              Draw.rect(g, x + 2, ry, W - 4, ROW, Anim.alpha(acc(), m.anim * 0.10f));
+                              Draw.round(g, x + 3, ry + 4, 2, ROW - 8, 1, Anim.alpha(acc(), m.anim));
+                          }
+                          Draw.text(g, font, m.name, x + 11, ry + 4, m.broken ? 0xFFFF7A8F : (m.isEnabled() ? TXT : DIM));
+                          if (m.favorite) Draw.text(g, font, "*", x + W - 26, ry + 4, 0xFFFFC94D);
+                          if (!m.settings.isEmpty()) {
+                              int cx = x + W - 13;
+                              Draw.rect(g, cx, ry + 7, 5, 1, Anim.alpha(DIM, 0.6f + m.expandAnim * 0.4f));
+                              if (m.expandAnim < 0.99f) Draw.rect(g, cx + 2, ry + 5, 1, 5, Anim.alpha(DIM, 1 - m.expandAnim));
+                          }
+                          if (m.getKey() > 0 || m.getMouse() >= 0) {
+                              String k = bind(m);
+                              Draw.round(g, x + W - 40 - font.width(k), ry + 4, font.width(k) + 6, 9, 2, 0xFF21212C);
+                              Draw.text(g, font, k, x + W - 37 - font.width(k), ry + 5, MUTE);
+                          }
+                      } else if (r.type == SET) {
+                          Setting s = r.s;
+                          Draw.round(g, x + 6, ry + 1, W - 12, SROW - 2, 3, hov ? 0xFF1D1D28 : 0xFF171722);
+                          if (s instanceof Bool b) {
+                              s.anim = Anim.to(s.anim, b.get());
+                              Draw.text(g, font, b.name, x + 11, ry + 3, Draw.mix(DIM, TXT, s.anim));
+                              int tx = x + W - 26, ty = ry + 4;
+                              Draw.round(g, tx, ty, 16, 7, 3, Draw.mix(0xFF33333F, acc(), s.anim));
+                              Draw.round(g, tx + 1 + (int) (s.anim * 8), ty + 1, 6, 5, 2, 0xFFFFFFFF);
+                          } else if (s instanceof Num n) {
+                              Draw.text(g, font, n.name, x + 11, ry + 2, DIM);
+                              Draw.textR(g, font, String.format("%.2f", n.get()), x + W - 11, ry + 2, TXT);
+                              int bx = x + 11, bw = W - 22, by = ry + SROW - 5, fw = (int) (bw * n.ratio());
+                              Draw.round(g, bx, by, bw, 2, 1, 0xFF2E2E3A);
+                              Draw.round(g, bx, by, Math.max(2, fw), 2, 1, acc());
+                              Draw.round(g, bx + fw - 2, by - 2, 4, 6, 2, 0xFFFFFFFF);
+                          } else if (s instanceof Mode md) {
+                              Draw.text(g, font, md.name, x + 11, ry + 3, DIM);
+                              String v = md.get();
+                              int pw = font.width(v) + 10, px = x + W - 11 - pw;
+                              Draw.round(g, px, ry + 2, pw, SROW - 5, 3, 0xFF232331);
+                              Draw.textC(g, font, v, px + pw / 2, ry + 3, acc());
+                          } else if (s instanceof Color c) {
+                              Draw.text(g, font, c.name, x + 11, ry + 3, DIM);
+                              Draw.round(g, x + W - 28, ry + 3, 17, 8, 2, 0xFF000000);
+                              Draw.round(g, x + W - 27, ry + 4, 15, 6, 2, c.get());
+                          } else if (s instanceof Act) {
+                              Draw.textC(g, font, s.name, x + W / 2, ry + 3, hov ? acc() : 0xFF9FE8C0);
+                          }
+                      } else if (r.type == PICKER) {
+                          Color c = (Color) r.s;
+                          int px = x + 10, py = ry + 4, pw = W - 20, ph = 34;
+                          for (int i = 0; i < pw; i += 2) for (int j = 0; j < ph; j += 2)
+                              Draw.rect(g, px + i, py + j, 2, 2, Draw.hsv(c.h, i / (float) pw, 1f - j / (float) ph));
+                          int kx = px + (int) (c.s * pw), ky = py + (int) ((1 - c.v) * ph);
+                          Draw.round(g, kx - 2, ky - 2, 5, 5, 2, 0xFFFFFFFF);
+                          int hy = py + ph + 4;
+                          for (int i = 0; i < pw; i += 2) Draw.rect(g, px + i, hy, 2, 6, Draw.hsv(i / (float) pw, 1f, 1f));
+                          Draw.rect(g, px + (int) (c.h * pw) - 1, hy - 1, 2, 8, 0xFFFFFFFF);
+                          Draw.round(g, px, hy + 9, 14, 6, 2, c.get());
+                          Draw.text(g, font, String.format("#%06X", c.get() & 0xFFFFFF), px + 19, hy + 9, DIM);
+                      } else if (r.type == BIND) {
+                          Draw.round(g, x + 6, ry + 1, W - 12, SROW - 2, 3, hov ? 0xFF1D1D28 : 0xFF171722);
+                          Draw.text(g, font, "Bind", x + 11, ry + 3, DIM);
+                          Draw.textR(g, font, listening == r.m ? "..." : bind(r.m), x + W - 11, ry + 3, listening == r.m ? acc() : 0xFF9FE8C0);
+                      } else {
+                          Draw.round(g, x + 6, ry + 1, W - 12, SROW - 2, 3, hov ? 0xFF241A22 : 0xFF171722);
+                          Draw.textC(g, font, "reset module", x + W / 2, ry + 3, hov ? 0xFFFF7A8F : MUTE);
+                      }
+                  }
+                  g.pose().popPose();
+                  Draw.unscissor(g);
+                  int ch = contentH(p);
+                  if (ch > bodyH(p)) {
+                      int th = Math.max(14, (int) (bodyH(p) * (bodyH(p) / (float) ch)));
+                      int ty = top + (int) ((bodyH(p) - th) * (p.scroll / Math.max(1, ch - bodyH(p))));
+                      Draw.round(g, x + W - 4, top + 2, 2, bodyH(p) - 4, 1, 0xFF22222C);
+                      Draw.round(g, x + W - 4, ty, 2, th, 1, Anim.alpha(acc(), 0.8f));
+                  }
+              }
+
+              static String bind(Module m) {
+                  if (m.getMouse() >= 0) return "M" + (m.getMouse() + 1);
+                  int k = m.getKey();
+                  if (k <= 0) return "none";
+                  String n = GLFW.glfwGetKeyName(k, 0);
+                  if (n != null) return n.toUpperCase();
+                  return switch (k) {
+                      case GLFW.GLFW_KEY_LEFT_SHIFT -> "LSHIFT";
+                      case GLFW.GLFW_KEY_RIGHT_SHIFT -> "RSHIFT";
+                      case GLFW.GLFW_KEY_LEFT_CONTROL -> "LCTRL";
+                      case GLFW.GLFW_KEY_LEFT_ALT -> "LALT";
+                      case GLFW.GLFW_KEY_TAB -> "TAB";
+                      default -> "K" + k;
+                  };
+              }
+
+              void front(Panel p) { panels.remove(p); panels.add(p); }
+
+              boolean click(Panel p, Row r, double mx, double my, int btn) {
+                  int x = (int) p.x;
+                  if (r.type == MODULE) {
+                      if (btn == 2) r.m.favorite = !r.m.favorite;
+                      else if (btn == 1 || r.m.locked) r.m.expanded = !r.m.expanded;
+                      else { r.m.toggle(); r.m.broken = false; }
+                      Bro.cfg.save(); return true;
+                  }
+                  if (r.type == BIND) { listening = r.m; return true; }
+                  if (r.type == RESET) { r.m.reset(); Bro.cfg.save(); return true; }
+                  if (r.type == PICKER) {
+                      Color c = (Color) r.s;
+                      int px = x + 10, py = (int) (p.y + HEAD + r.y - p.scroll) + 4, pw = W - 20;
+                      if (my >= py && my < py + 34) { c.setHsv(c.h, (float) ((mx - px) / pw), 1f - (float) ((my - py) / 34)); picker = c; pickMode = 1; pickP = p; }
+                      else if (my >= py + 38 && my < py + 44) { c.setHsv((float) ((mx - px) / pw), c.s, c.v); picker = c; pickMode = 2; pickP = p; }
+                      return true;
+                  }
+                  Setting s = r.s;
+                  if (s instanceof Bool b) b.toggle();
+                  else if (s instanceof Mode md) {
+                      int pw = font.width(md.get()) + 10, px = x + W - 11 - pw;
+                      md.cycle(btn == 1 || mx < px + pw / 2f ? -1 : 1);
+                  } else if (s instanceof Num n) {
+                      long now = System.currentTimeMillis();
+                      if (now - lastClick < 300 && lastSet == s) n.reset();
+                      else n.ratio((mx - (x + 11)) / (W - 22));
+                      lastClick = now; lastSet = s; slider = n; sliderP = p;
+                  } else if (s instanceof Color c) c.open = !c.open;
+                  else if (s instanceof Act a) a.run.run();
+                  Bro.cfg.save();
+                  return true;
+              }
+
+              @Override public boolean mouseClicked(double rx, double ry, int btn) {
+                  double mx = rx / sc(), my = ry / sc();
+                  if (listening != null && btn >= 2) { listening.setMouse(btn); listening = null; Bro.cfg.save(); return true; }
+                  for (int i = panels.size() - 1; i >= 0; i--) {
+                      Panel p = panels.get(i);
+                      if (mx >= p.x && mx <= p.x + W && my >= p.y && my <= p.y + HEAD) {
+                          front(p);
+                          if (btn == 1) p.open = !p.open;
+                          else { p.drag = true; p.dx = (float) (mx - p.tx); p.dy = (float) (my - p.ty); }
+                          return true;
+                      }
+                      if (!p.open || mx < p.x || mx > p.x + W) continue;
+                      if (my < p.y + HEAD || my > p.y + HEAD + bodyH(p) * p.openAnim) continue;
+                      front(p);
+                      double rel = my + p.scroll - (p.y + HEAD);
+                      for (Row r : layout.getOrDefault(p, List.of()))
+                          if (rel >= r.y && rel < r.y + r.h) return click(p, r, mx, my, btn);
+                      return true;
+                  }
+                  return super.mouseClicked(rx, ry, btn);
+              }
+
+              @Override public boolean mouseDragged(double rx, double ry, int btn, double dx, double dy) {
+                  double mx = rx / sc(), my = ry / sc();
+                  if (slider != null && sliderP != null) {
+                      double span = (W - 22) * (hasShiftDown() ? 6 : 1);
+                      double center = sliderP.x + 11 + (W - 22) * slider.ratio();
+                      slider.ratio(slider.ratio() + (mx - center) / span);
+                      return true;
+                  }
+                  if (picker != null && pickP != null) {
+                      int px = (int) pickP.x + 10, pw = W - 20;
+                      float t = Anim.clamp((float) ((mx - px) / pw));
+                      if (pickMode == 2) picker.setHsv(t, picker.s, picker.v);
+                      else for (Row r : layout.getOrDefault(pickP, List.of()))
+                          if (r.type == PICKER && r.s == picker) {
+                              int py = (int) (pickP.y + HEAD + r.y - pickP.scroll) + 4;
+                              picker.setHsv(picker.h, t, 1f - Anim.clamp((float) ((my - py) / 34f)));
+                          }
+                      return true;
+                  }
+                  for (Panel p : panels) if (p.drag) {
+                      float nx = (float) (mx - p.dx), ny = (float) (my - p.dy);
+                      if (Bro.ccfg.snap.get()) { nx = Math.round(nx / 8f) * 8f; ny = Math.round(ny / 8f) * 8f; }
+                      p.tx = Math.max(2, Math.min(vw() - W - 2, nx));
+                      p.ty = Math.max(TOP + 2, Math.min(vh() - HEAD - 4, ny));
+                      return true;
+                  }
+                  return super.mouseDragged(rx, ry, btn, dx, dy);
+              }
+
+              @Override public boolean mouseReleased(double mx, double my, int btn) {
+                  for (Panel p : panels) p.drag = false;
+                  if (slider != null || picker != null) { slider = null; sliderP = null; picker = null; pickP = null; Bro.cfg.save(); }
+                  return super.mouseReleased(mx, my, btn);
+              }
+
+              @Override public boolean mouseScrolled(double rx, double ry, double sx, double sy) {
+                  double mx = rx / sc(), my = ry / sc();
+                  for (Panel p : panels) {
+                      if (!p.open || mx < p.x || mx > p.x + W || my < p.y) continue;
+                      int max = Math.max(0, contentH(p) - bodyH(p));
+                      p.scrollT = Math.max(0, Math.min(max, (float) (p.scrollT - sy * 20)));
+                      return true;
+                  }
+                  return super.mouseScrolled(rx, ry, sx, sy);
+              }
+
+              @Override public boolean charTyped(char c, int mods) {
+                  if (listening == null && search.length() < 20 && (Character.isLetterOrDigit(c) || c == ' ')) { search += Character.toLowerCase(c); return true; }
+                  return super.charTyped(c, mods);
+              }
+
+              @Override public boolean keyPressed(int key, int sc, int mods) {
+                  if (listening != null) {
+                      listening.setKey(key == GLFW.GLFW_KEY_ESCAPE || key == GLFW.GLFW_KEY_DELETE ? -1 : key);
+                      listening = null; Bro.cfg.save(); return true;
+                  }
+                  if (key == GLFW.GLFW_KEY_BACKSPACE && !search.isEmpty()) { search = search.substring(0, search.length() - 1); return true; }
+                  if (key == GLFW.GLFW_KEY_ENTER && !search.isEmpty()) {
+                      for (Module m : Bro.modules.all()) if (match(m) && !m.locked) { m.toggle(); Bro.cfg.save(); break; }
+                      return true;
+                  }
+                  if (key == GLFW.GLFW_KEY_ESCAPE && !search.isEmpty()) { search = ""; return true; }
+                  if (key == GLFW.GLFW_KEY_RIGHT_SHIFT || key == GLFW.GLFW_KEY_ESCAPE) { close(); return true; }
+                  return super.keyPressed(key, sc, mods);
+              }
+
+              @Override public void close() { Bro.cfg.save(); super.close(); }
+              @Override public boolean isPauseScreen() { return false; }
+          }
+          JAVA
+
+      - name: Resolve versions and write build files
+        run: |
+          set -e
+          cat > .gen/setup.py <<'PY'
+          import os, re, sys, urllib.request, xml.etree.ElementTree as ET
+          loader = os.environ.get('LOADER', 'neoforge')
+          mc = os.environ.get('MC', '1.21.11')
+
+          def versions(url):
+              with urllib.request.urlopen(url, timeout=90) as r:
+                  root = ET.fromstring(r.read())
+              return [v.text for v in root.iter('version') if v.text]
+
+          def key(v):
+              return [int(x) for x in re.findall(r'\d+', v)]
+
+          def pick(vs, pref):
+              f = [v for v in vs if v.startswith(pref)]
+              return sorted(f, key=key)[-1] if f else None
+
+          os.makedirs('src/main/resources/META-INF', exist_ok=True)
+          os.makedirs('src/main/java/bro/client', exist_ok=True)
+          open('gradle.properties', 'w').write('org.gradle.jvmargs=-Xmx3G\norg.gradle.daemon=false\n')
+
+          COMMON = ("group = 'bro'\nversion = '1.0.0'\n"
+                    "base { archivesName = 'broclient' }\n"
+                    "java.toolchain.languageVersion = JavaLanguageVersion.of(21)\n"
+                    "tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }\n")
+
+          if loader == 'neoforge':
+              nv = pick(versions('https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml'),
+                        mc.split('.', 1)[1] + '.')
+              if not nv:
+                  print('NeoForge has no builds for ' + mc); sys.exit(1)
+              pv = pick(versions('https://plugins.gradle.org/m2/net/neoforged/moddev/net.neoforged.moddev.gradle.plugin/maven-metadata.xml'), '2.')
+              if not pv:
+                  print('ModDevGradle not found'); sys.exit(1)
+              print('NeoForge ' + nv + ' / ModDevGradle ' + pv)
+              open('settings.gradle', 'w').write("rootProject.name = 'broclient'\n")
+              open('build.gradle', 'w').write(
+                  "buildscript {\n repositories { gradlePluginPortal(); maven { url = 'https://maven.neoforged.net/releases' } }\n"
+                  " dependencies { classpath 'net.neoforged.moddev:net.neoforged.moddev.gradle.plugin:" + pv + "' }\n}\n"
+                  "apply plugin: 'net.neoforged.moddev'\n" + COMMON +
+                  "neoForge {\n version = '" + nv + "'\n runs { client { client() } }\n}\n")
+              open('src/main/resources/META-INF/neoforge.mods.toml', 'w').write(
+                  'modLoader = "javafml"\nloaderVersion = "[1,)"\nlicense = "MIT"\n\n'
+                  '[[mods]]\nmodId = "broclient"\nversion = "1.0.0"\ndisplayName = "BroClient"\n'
+                  'description = "utility client"\n')
+              open('src/main/java/bro/client/Entry.java', 'w').write('''package bro.client;
+
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.resources.ResourceLocation;
+          import net.neoforged.bus.api.IEventBus;
+          import net.neoforged.bus.api.SubscribeEvent;
+          import net.neoforged.fml.common.Mod;
+          import net.neoforged.neoforge.client.event.ClientTickEvent;
+          import net.neoforged.neoforge.client.event.RegisterGuiLayersEvent;
+          import net.neoforged.neoforge.common.NeoForge;
+
+          @Mod("broclient")
+          public class Entry {
+              public Entry(IEventBus bus) {
+                  Bro.init();
+                  NeoForge.EVENT_BUS.register(this);
+                  bus.addListener(this::layers);
+              }
+              private void layers(RegisterGuiLayersEvent e) {
+                  e.registerAboveAll(ResourceLocation.fromNamespaceAndPath("broclient", "hud"),
+                      (g, delta) -> Bro.hud(g, 1.0f));
+              }
+              @SubscribeEvent public void tick(ClientTickEvent.Post e) { Bro.tick(Minecraft.getInstance()); }
+          }
+          ''')
+          else:
+              fv = pick(versions('https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml'), mc + '-')
+              if not fv:
+                  print('Forge has NO builds for ' + mc + '. Re-run with loader=neoforge.'); sys.exit(1)
+              gv = pick(versions('https://maven.minecraftforge.net/net/minecraftforge/gradle/ForgeGradle/maven-metadata.xml'), '6.0.')
+              if not gv:
+                  print('ForgeGradle not found'); sys.exit(1)
+              print('Forge ' + fv + ' / ForgeGradle ' + gv)
+              open('settings.gradle', 'w').write("rootProject.name = 'broclient'\n")
+              open('build.gradle', 'w').write(
+                  "buildscript {\n repositories { gradlePluginPortal(); mavenCentral(); maven { url = 'https://maven.minecraftforge.net/' } }\n"
+                  " dependencies { classpath 'net.minecraftforge.gradle:ForgeGradle:" + gv + "' }\n}\n"
+                  "apply plugin: 'net.minecraftforge.gradle'\n" + COMMON +
+                  "minecraft {\n mappings channel: 'official', version: '" + mc + "'\n copyIdeResources = true\n"
+                  " runs { client { workingDirectory project.file('run')\n  mods { broclient { source sourceSets.main } } } }\n}\n"
+                  "dependencies { minecraft 'net.minecraftforge:forge:" + fv + "' }\n")
+              open('src/main/resources/META-INF/mods.toml', 'w').write(
+                  'modLoader = "javafml"\nloaderVersion = "[1,)"\nlicense = "MIT"\n\n'
+                  '[[mods]]\nmodId = "broclient"\nversion = "1.0.0"\ndisplayName = "BroClient"\n'
+                  'description = "utility client"\n')
+              open('src/main/java/bro/client/Entry.java', 'w').write('''package bro.client;
+
+          import net.minecraft.client.Minecraft;
+          import net.minecraftforge.client.event.RenderGuiEvent;
+          import net.minecraftforge.common.MinecraftForge;
+          import net.minecraftforge.event.TickEvent;
+          import net.minecraftforge.eventbus.api.SubscribeEvent;
+          import net.minecraftforge.fml.common.Mod;
+
+          @Mod("broclient")
+          public class Entry {
+              public Entry() {
+                  Bro.init();
+                  MinecraftForge.EVENT_BUS.register(this);
+              }
+              @SubscribeEvent public void tick(TickEvent.ClientTickEvent.Post e) { Bro.tick(Minecraft.getInstance()); }
+              @SubscribeEvent public void gui(RenderGuiEvent.Post e) { Bro.hud(e.getGuiGraphics(), 1.0f); }
+          }
+          ''')
+          PY
+          python3 .gen/setup.py
+
+      - name: Build
+        run: gradle build --no-daemon --stacktrace
+
+      - name: Pack sources
+        if: always()
+        run: zip -r BroClient-source.zip src build.gradle settings.gradle gradle.properties .github
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: BroClient-source
+          path: BroClient-source.zip
+
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: BroClient-jar
+          path: build/libs/*.jar
