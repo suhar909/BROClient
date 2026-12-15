@@ -1,38 +1,148 @@
-name: BroClient
+name: BroClient-Forge
 on:
   push:
   workflow_dispatch:
     inputs:
-      loader:
-        description: 'Лоадер'
-        type: choice
-        options: [neoforge, forge]
-        default: neoforge
       mc:
         description: 'Версия Minecraft'
         default: '1.21.11'
+      forge:
+        description: 'Версия Forge (пусто = авто)'
+        default: ''
 
 env:
-  LOADER: ${{ inputs.loader || 'neoforge' }}
   MC: ${{ inputs.mc || '1.21.11' }}
+  FORGE: ${{ inputs.forge || '' }}
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Prepare Forge build (official MDK)
+        id: prep
+        run: |
+          set -e
+          mkdir -p .gen
+          cat > .gen/prep.py <<'PY'
+          import os, re, sys, io, shutil, zipfile, urllib.request, xml.etree.ElementTree as ET
+
+          mc = os.environ.get('MC', '1.21.11')
+          explicit = os.environ.get('FORGE', '').strip()
+          base = 'https://maven.minecraftforge.net/net/minecraftforge/forge/'
+
+          def fetch(url, timeout=180):
+              req = urllib.request.Request(url, headers={'User-Agent': 'curl/8'})
+              with urllib.request.urlopen(req, timeout=timeout) as r:
+                  return r.read()
+
+          def versions(url):
+              return [v.text for v in ET.fromstring(fetch(url)).iter('version') if v.text]
+
+          def numkey(v):
+              return [int(x) for x in re.findall(r'\d+', v)]
+
+          if explicit:
+              full = explicit if explicit.startswith(mc + '-') else mc + '-' + explicit
+          else:
+              vs = [v for v in versions(base + 'maven-metadata.xml') if v.startswith(mc + '-')]
+              if not vs:
+                  print('No Forge builds for ' + mc); sys.exit(1)
+              full = sorted(vs, key=numkey)[-1]
+          print('Forge:', full)
+
+          gradle_ver = '8.10'
+          used_mdk = False
+          try:
+              z = zipfile.ZipFile(io.BytesIO(fetch(base + full + '/forge-' + full + '-mdk.zip')))
+              names = [n for n in z.namelist() if not n.endswith('/')]
+              def find(suffix):
+                  c = [n for n in names if n.replace('\\', '/').endswith(suffix)]
+                  return sorted(c, key=lambda s: (s.count('/'), len(s)))[0] if c else None
+              bg, gp, sg, wp = find('build.gradle'), find('gradle.properties'), find('settings.gradle'), find('gradle-wrapper.properties')
+              if bg:
+                  open('build.gradle', 'wb').write(z.read(bg)); used_mdk = True
+                  print('MDK build.gradle used')
+              if gp: open('gradle.properties', 'wb').write(z.read(gp))
+              if sg: open('settings.gradle', 'wb').write(z.read(sg))
+              if wp:
+                  m = re.search(r'gradle-(\d+\.\d+(?:\.\d+)?)-(?:bin|all)\.zip', z.read(wp).decode('utf-8', 'ignore'))
+                  if m: gradle_ver = m.group(1)
+          except Exception as e:
+              print('MDK unavailable:', e)
+
+          if not used_mdk:
+              fg = None
+              try:
+                  fv = versions('https://maven.minecraftforge.net/net/minecraftforge/gradle/ForgeGradle/maven-metadata.xml')
+                  six = [v for v in fv if v.startswith('6.')]
+                  fg = sorted(six or fv, key=numkey)[-1]
+              except Exception as e:
+                  print('FG metadata failed:', e)
+              fg = fg or '6.0.36'
+              print('Fallback ForgeGradle:', fg)
+              open('settings.gradle', 'w').write("rootProject.name = 'broclient'\n")
+              open('build.gradle', 'w').write(
+                  "buildscript {\n repositories { gradlePluginPortal(); mavenCentral(); maven { url = 'https://maven.minecraftforge.net/' } }\n"
+                  " dependencies { classpath 'net.minecraftforge.gradle:ForgeGradle:" + fg + "' }\n}\n"
+                  "apply plugin: 'net.minecraftforge.gradle'\n"
+                  "group = 'bro'\nversion = '1.0.0'\nbase { archivesName = 'broclient' }\n"
+                  "java.toolchain.languageVersion = JavaLanguageVersion.of(21)\n"
+                  "tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }\n"
+                  "minecraft {\n mappings channel: 'official', version: '" + mc + "'\n copyIdeResources = true\n"
+                  " runs { client { workingDirectory project.file('run')\n mods { broclient { source sourceSets.main } } } }\n}\n"
+                  "dependencies { minecraft 'net.minecraftforge:forge:" + full + "' }\n")
+
+          props = {}
+          if os.path.exists('gradle.properties'):
+              for line in open('gradle.properties', encoding='utf-8', errors='ignore'):
+                  line = line.strip()
+                  if line and not line.startswith('#') and '=' in line:
+                      k, v = line.split('=', 1); props[k.strip()] = v.strip()
+          props.setdefault('minecraft_version', mc)
+          props.setdefault('forge_version', full.split('-', 1)[1])
+          props.update({'mod_id': 'broclient', 'mod_name': 'BroClient', 'mod_version': '1.0.0',
+                        'mod_group_id': 'bro', 'mod_authors': 'bro', 'mod_license': 'MIT',
+                        'mod_description': 'utility client'})
+          props['org.gradle.jvmargs'] = '-Xmx4G'
+          props['org.gradle.daemon'] = 'false'
+          open('gradle.properties', 'w', encoding='utf-8').write('\n'.join(k + '=' + v for k, v in props.items()) + '\n')
+
+          shutil.rmtree('src', ignore_errors=True)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write('gradle=' + gradle_ver + '\n')
+          print('Gradle:', gradle_ver)
+          PY
+          python3 .gen/prep.py
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
+
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.10'
+          gradle-version: ${{ steps.prep.outputs.gradle }}
 
       - name: Generate sources
         run: |
           set -e
-          mkdir -p src/main/java/bro/client src/main/resources/META-INF .gen
+          mkdir -p src/main/java/bro/client src/main/resources/META-INF
+          : > src/main/resources/META-INF/accesstransformer.cfg
+
+          cat > src/main/resources/META-INF/mods.toml <<'TOML'
+          modLoader = "javafml"
+          loaderVersion = "[1,)"
+          license = "MIT"
+
+          [[mods]]
+          modId = "broclient"
+          version = "1.0.0"
+          displayName = "BroClient"
+          authors = "bro"
+          description = "utility client"
+          TOML
 
           cat > src/main/java/bro/client/Util.java <<'JAVA'
           package bro.client;
@@ -65,7 +175,7 @@ jobs:
           import java.util.Optional;
 
           public final class Util {
-              public static Minecraft mc = Minecraft.getInstance();
+              public static Minecraft mc;
 
               public static final class Anim {
                   public static float dt = 1f / 60f;
@@ -90,7 +200,6 @@ jobs:
               }
 
               public static final class Draw {
-                  public static boolean SCISSOR_MATRIX_AWARE = true;
                   public static float scale = 1f;
                   public static void rect(GuiGraphics g, int x, int y, int w, int h, int c) { if (w > 0 && h > 0) g.fill(x, y, x + w, y + h, c); }
                   public static void round(GuiGraphics g, int x, int y, int w, int h, int r, int c) {
@@ -112,10 +221,7 @@ jobs:
                   public static void text(GuiGraphics g, Font f, String s, int x, int y, int c) { g.drawString(f, s, x, y, c, false); }
                   public static void textC(GuiGraphics g, Font f, String s, int cx, int y, int c) { text(g, f, s, cx - f.width(s) / 2, y, c); }
                   public static void textR(GuiGraphics g, Font f, String s, int rx, int y, int c) { text(g, f, s, rx - f.width(s), y, c); }
-                  public static void scissor(GuiGraphics g, int x, int y, int w, int h) {
-                      if (SCISSOR_MATRIX_AWARE) g.enableScissor(x, y, x + w, y + h);
-                      else g.enableScissor((int) (x * scale), (int) (y * scale), (int) ((x + w) * scale), (int) ((y + h) * scale));
-                  }
+                  public static void scissor(GuiGraphics g, int x, int y, int w, int h) { g.enableScissor(x, y, x + w, y + h); }
                   public static void unscissor(GuiGraphics g) { g.disableScissor(); }
                   public static int hsv(float h, float s, float v) {
                       return 0xFF000000 | (java.awt.Color.HSBtoRGB(h % 1f, Anim.clamp(s), Anim.clamp(v)) & 0xFFFFFF);
@@ -132,8 +238,8 @@ jobs:
 
               public static final class Compat {
                   public static final List<String> LOG = new ArrayList<>();
-                  private static boolean init, screenScanned, camScanned, winScanned;
-                  private static Method mFov, mRange, mSelect, mCamPos, mScreen, mWindow;
+                  private static boolean init, screenScan, camPosScan, camEntScan, winScan;
+                  private static Method mFov, mRange, mSelect, mCamPos, mCamEnt, mScreen, mWindow;
                   private static Field fSelected, fInvuln, fHurt, fScreen, fWindow;
 
                   private static void ok(String s) { LOG.add("+ " + s); }
@@ -152,8 +258,8 @@ jobs:
                                   x.setAccessible(true); mFov = x; break;
                               }
                           }
-                          if (mFov != null) ok("GameRenderer FOV"); else no("GameRenderer FOV");
-                      } catch (Throwable t) { no("GameRenderer FOV"); }
+                          if (mFov != null) ok("FOV"); else no("FOV");
+                      } catch (Throwable t) { no("FOV"); }
                       try { mRange = Player.class.getMethod("entityInteractionRange"); ok("entityInteractionRange"); }
                       catch (Throwable t) { no("entityInteractionRange -> 3.0"); }
                       try { mSelect = Inventory.class.getMethod("setSelectedSlot", int.class); ok("setSelectedSlot"); }
@@ -168,25 +274,23 @@ jobs:
                   }
 
                   public static List<String> report() {
-                      ensure(); window(); hasScreen(Minecraft.getInstance()); camPos(1f);
+                      ensure(); window(); hasScreen(Minecraft.getInstance()); camPos(1f); camEntity(1f);
                       return LOG;
                   }
 
                   public static long window() {
                       long w = GLFW.glfwGetCurrentContext();
                       if (w != 0L) return w;
-                      if (!winScanned) {
-                          winScanned = true;
+                      if (!winScan) {
+                          winScan = true;
                           try {
                               Object win = Minecraft.getInstance().getWindow();
-                              for (Method x : win.getClass().getMethods()) {
+                              for (Method x : win.getClass().getMethods())
                                   if (x.getParameterCount() == 0 && x.getReturnType() == long.class) {
-                                      x.setAccessible(true); mWindow = x; ok("Window handle via " + x.getName()); break;
+                                      x.setAccessible(true); mWindow = x; ok("window via " + x.getName()); break;
                                   }
-                              }
-                              if (mWindow == null) for (Field f : win.getClass().getDeclaredFields()) {
-                                  if (f.getType() == long.class) { f.setAccessible(true); fWindow = f; ok("Window field " + f.getName()); break; }
-                              }
+                              if (mWindow == null) for (Field f : win.getClass().getDeclaredFields())
+                                  if (f.getType() == long.class) { f.setAccessible(true); fWindow = f; ok("window field"); break; }
                           } catch (Throwable t) { no("window handle"); }
                       }
                       try {
@@ -207,18 +311,17 @@ jobs:
                   }
 
                   public static boolean hasScreen(Minecraft m) {
-                      if (!screenScanned) {
-                          screenScanned = true;
+                      if (m == null) return false;
+                      if (!screenScan) {
+                          screenScan = true;
                           try {
-                              for (Field f : Minecraft.class.getDeclaredFields()) {
+                              for (Field f : Minecraft.class.getDeclaredFields())
                                   if (f.getType() == Screen.class) { f.setAccessible(true); fScreen = f; ok("screen field " + f.getName()); break; }
-                              }
-                              if (fScreen == null) for (Method x : Minecraft.class.getDeclaredMethods()) {
+                              if (fScreen == null) for (Method x : Minecraft.class.getDeclaredMethods())
                                   if (x.getParameterCount() == 0 && x.getReturnType() == Screen.class) {
                                       x.setAccessible(true); mScreen = x; ok("screen getter " + x.getName()); break;
                                   }
-                              }
-                              if (fScreen == null && mScreen == null) no("screen accessor -> gui timestamp");
+                              if (fScreen == null && mScreen == null) no("screen accessor -> timestamp");
                           } catch (Throwable t) { no("screen accessor"); }
                       }
                       try {
@@ -230,22 +333,41 @@ jobs:
 
                   public static Vec3 camPos(float pt) {
                       Minecraft m = Minecraft.getInstance();
-                      if (!camScanned) {
-                          camScanned = true;
+                      if (!camPosScan) {
+                          camPosScan = true;
                           try {
-                              for (Method x : Camera.class.getMethods()) {
+                              for (Method x : Camera.class.getMethods())
                                   if (x.getParameterCount() == 0 && x.getReturnType() == Vec3.class
                                           && x.getName().toLowerCase().contains("pos")) {
-                                      x.setAccessible(true); mCamPos = x; ok("Camera pos via " + x.getName()); break;
+                                      x.setAccessible(true); mCamPos = x; ok("camera pos via " + x.getName()); break;
                                   }
-                              }
-                              if (mCamPos == null) no("Camera pos -> player eye");
-                          } catch (Throwable t) { no("Camera pos"); }
+                              if (mCamPos == null) no("camera pos -> eye");
+                          } catch (Throwable t) { no("camera pos"); }
                       }
                       if (mCamPos != null) try {
                           return (Vec3) mCamPos.invoke(m.gameRenderer.getMainCamera());
                       } catch (Throwable ignored) {}
                       return m.player != null ? m.player.getEyePosition(pt) : Vec3.ZERO;
+                  }
+
+                  public static Entity camEntity(float pt) {
+                      Minecraft m = Minecraft.getInstance();
+                      if (!camEntScan) {
+                          camEntScan = true;
+                          try {
+                              for (Method x : Camera.class.getMethods())
+                                  if (x.getParameterCount() == 0 && Entity.class.isAssignableFrom(x.getReturnType())
+                                          && x.getName().toLowerCase().contains("entity")) {
+                                      x.setAccessible(true); mCamEnt = x; ok("camera entity via " + x.getName()); break;
+                                  }
+                              if (mCamEnt == null) no("camera entity -> player");
+                          } catch (Throwable t) { no("camera entity"); }
+                      }
+                      if (mCamEnt != null) try {
+                          Object v = mCamEnt.invoke(m.gameRenderer.getMainCamera());
+                          if (v instanceof Entity e) return e;
+                      } catch (Throwable ignored) {}
+                      return m.player;
                   }
 
                   public static double fov(float pt) {
@@ -261,8 +383,7 @@ jobs:
                   }
 
                   public static Vec3[] basis(float pt) {
-                      Minecraft m = Minecraft.getInstance();
-                      Entity v = m.player;
+                      Entity v = camEntity(pt);
                       if (v == null) return null;
                       double yr = Math.toRadians(v.getViewYRot(pt)), pr = Math.toRadians(v.getViewXRot(pt));
                       double cy = Math.cos(yr), sy = Math.sin(yr), cp = Math.cos(pr), sp = Math.sin(pr);
@@ -284,13 +405,13 @@ jobs:
                   public static int invuln(Entity e) {
                       ensure();
                       if (fInvuln != null) try { return fInvuln.getInt(e); } catch (Throwable ignored) {}
-                      if (fHurt != null) try { return fHurt.getInt(e); } catch (Throwable ignored) {}
+                      if (fHurt != null && e instanceof LivingEntity) try { return fHurt.getInt(e); } catch (Throwable ignored) {}
                       return 0;
                   }
 
                   public static int ping() {
                       Minecraft m = Minecraft.getInstance();
-                      if (m.getConnection() == null || m.player == null) return 0;
+                      if (m == null || m.getConnection() == null || m.player == null) return 0;
                       var pi = m.getConnection().getPlayerInfo(m.player.getUUID());
                       return pi == null ? 0 : pi.getLatency();
                   }
@@ -510,7 +631,7 @@ jobs:
           import java.util.List;
 
           public abstract class Module {
-              protected static Minecraft mc = Minecraft.getInstance();
+              protected static Minecraft mc;
 
               public enum Cat {
                   COMBAT("Combat"), VISUALS("Visuals"), MOVEMENT("Movement"), PLAYER("Player"), CLIENT("Client");
@@ -526,7 +647,6 @@ jobs:
               private int key = -1, mouse = -1;
               public boolean expanded, favorite, broken;
               public float anim, hoverAnim, expandAnim;
-              public int ticks;
 
               public Module(String name, String desc, Cat cat, int key) { this(name, desc, cat, key, false); }
               public Module(String name, String desc, Cat cat, int key, boolean locked) {
@@ -542,13 +662,12 @@ jobs:
 
               public void setEnabled(boolean v) {
                   if (locked || enabled == v) return;
-                  enabled = v; ticks = 0;
+                  enabled = v;
                   try { if (v) onEnable(); else onDisable(); }
-                  catch (Throwable t) { LoggerFactory.getLogger("BroClient").error("{} state hook failed", name, t); }
+                  catch (Throwable t) { LoggerFactory.getLogger("BroClient").error("{} hook failed", name, t); }
                   if (Bro.ccfg != null && Bro.ccfg.notifications.get()) Notify.push(name + (v ? " §aON" : " §cOFF"));
               }
               public void toggle() { setEnabled(!enabled); }
-              public void tickInternal() { ticks++; onTick(); }
               public void reset() { if (!locked) setEnabled(false); key = -1; mouse = -1; broken = false; for (Setting s : settings) s.reset(); }
 
               public void onEnable() {}
@@ -565,7 +684,7 @@ jobs:
               public static void crash(Module m, Throwable t) {
                   try { m.setEnabled(false); } catch (Throwable ignored) {}
                   m.broken = true;
-                  LoggerFactory.getLogger("BroClient").error("Module {} crashed and was disabled", m.name, t);
+                  LoggerFactory.getLogger("BroClient").error("Module {} crashed, disabled", m.name, t);
                   Notify.push(m.name + " §cупал, выключен");
               }
 
@@ -578,7 +697,7 @@ jobs:
                   public void tick() {
                       for (Module m : list) {
                           if (!m.isEnabled()) continue;
-                          try { m.tickInternal(); } catch (Throwable t) { crash(m, t); }
+                          try { m.onTick(); } catch (Throwable t) { crash(m, t); }
                       }
                   }
                   public void hud(GuiGraphics g, float pt) {
@@ -661,6 +780,7 @@ jobs:
                   double range() { return autoReach.get() ? Math.min(reach.get(), Compat.reach(mc.player)) : reach.get(); }
 
                   @Override public void onTick() {
+                      if (mc.gameMode == null) return;
                       if (atkCd > 0) atkCd--;
                       if (swCd > 0) swCd--;
                       double r = range();
@@ -746,7 +866,7 @@ jobs:
                   public TriggerBot() { super("TriggerBot", "Бьёт, когда прицел реально на цели", Cat.COMBAT, -1); }
                   @Override public void onTick() {
                       if (cd > 0) cd--;
-                      if (Compat.hasScreen(mc) || cd > 0) return;
+                      if (mc.gameMode == null || Compat.hasScreen(mc) || cd > 0) return;
                       if (!(mc.hitResult instanceof EntityHitResult ehr)) return;
                       if (!(ehr.getEntity() instanceof LivingEntity le) || !le.isAlive() || le.isSpectator()) return;
                       if (le instanceof Player && !players.get()) return;
@@ -808,8 +928,7 @@ jobs:
                           }
                           if (!ok || x2 < -20 || x1 > sw + 20 || y2 < -20 || y1 > sh + 20) continue;
                           float fade = dimHidden.get() && !en.vis() ? 0.45f : 1f;
-                          int base = e instanceof Player ? col.get() : healthColor(e);
-                          int c = Anim.alpha(base, fade);
+                          int c = Anim.alpha(e instanceof Player ? col.get() : healthColor(e), fade);
                           int a = (int) x1, b = (int) y1, d = (int) x2, f = (int) y2;
                           int bw = Math.max(2, d - a), bh = Math.max(2, f - b);
                           if (style.is("Full")) {
@@ -923,7 +1042,7 @@ jobs:
                   int old = -1;
                   public Zoom() { super("Zoom", "Приближение по клавише", Cat.VISUALS, GLFW.GLFW_KEY_C); }
                   @Override public void onEnable() { old = mc.options.fov().get(); mc.options.fov().set(fov.i()); }
-                  @Override public void onDisable() { if (old > 0) mc.options.fov().set(old); old = -1; }
+                  @Override public void onDisable() { if (old > 0 && mc.options != null) mc.options.fov().set(old); old = -1; }
               }
 
               public static class Sprint extends Module {
@@ -992,7 +1111,7 @@ jobs:
                   int cd;
                   public AutoTotem() { super("AutoTotem", "Кладёт тотем в оффхенд", Cat.PLAYER, -1); }
                   @Override public void onTick() {
-                      if (mc.gameMode == null) return;
+                      if (mc.gameMode == null || mc.player.containerMenu != mc.player.inventoryMenu) return;
                       if (mc.player.getOffhandItem().is(Items.TOTEM_OF_UNDYING)) return;
                       if (cd-- > 0) return;
                       Inventory inv = mc.player.getInventory();
@@ -1029,8 +1148,7 @@ jobs:
                           var log = LoggerFactory.getLogger("BroClient");
                           log.info("=== BroClient diagnostics ===");
                           for (String s : Compat.report()) log.info(s);
-                          log.info("window={} ping={} reach={}", Compat.window(), Compat.ping(),
-                                  mc.player != null ? Compat.reach(mc.player) : -1);
+                          log.info("window={} ping={}", Compat.window(), Compat.ping());
                           Notify.push("Отчёт в latest.log");
                       });
                   }
@@ -1047,6 +1165,7 @@ jobs:
           import net.minecraft.client.Minecraft;
           import net.minecraft.client.gui.GuiGraphics;
           import org.lwjgl.glfw.GLFW;
+          import org.slf4j.LoggerFactory;
 
           import java.nio.file.Files;
           import java.nio.file.Path;
@@ -1057,8 +1176,8 @@ jobs:
               public static Module.Registry modules;
               public static Mods.ClientCfg ccfg;
               public static Config cfg;
-              public static Gui gui;
-              private static boolean ready, loaded;
+              private static Gui guiInstance;
+              private static boolean ready, loaded, failed;
               private static final Set<Integer> HELD = new HashSet<>();
 
               public static void init() {
@@ -1069,7 +1188,11 @@ jobs:
                   modules.add(Mods.create());
                   modules.add(ccfg);
                   cfg = new Config();
-                  gui = new Gui();
+              }
+
+              public static Gui gui() {
+                  if (guiInstance == null) guiInstance = new Gui();
+                  return guiInstance;
               }
 
               public static int accent() { return ccfg == null ? 0xFF7A5CFF : ccfg.accent.get(); }
@@ -1084,49 +1207,64 @@ jobs:
               }
 
               public static void tick(Minecraft mc) {
-                  init();
-                  refresh(mc);
-                  if (!loaded && mc.options != null) {
-                      loaded = true;
-                      boolean firstRun = !Files.exists(cfg.path());
-                      cfg.load();
-                      if (firstRun) {
-                          Module h = modules.find("HUD");
-                          if (h != null) h.setEnabled(true);
-                          cfg.save();
+                  if (failed || mc == null) return;
+                  try {
+                      init();
+                      refresh(mc);
+                      if (!loaded && mc.options != null && mc.getWindow() != null && mc.font != null) {
+                          loaded = true;
+                          boolean firstRun = !Files.exists(cfg.path());
+                          cfg.load();
+                          if (firstRun) {
+                              Module h = modules.find("HUD");
+                              if (h != null) h.setEnabled(true);
+                              cfg.save();
+                          }
                       }
+                      if (!loaded) return;
+                      long w = Compat.window();
+                      if (w == 0L) return;
+                      boolean screen = Compat.hasScreen(mc);
+                      if (pressed(w, GLFW.GLFW_KEY_RIGHT_SHIFT) && !screen) {
+                          Gui g = gui();
+                          g.prime();
+                          mc.setScreen(g);
+                      }
+                      for (Module m : modules.all()) {
+                          if (m.locked) continue;
+                          if (m.getKey() > 0) {
+                              boolean jp = pressed(w, m.getKey());
+                              if (jp && !screen) { m.toggle(); cfg.save(); }
+                          }
+                          int mb = m.getMouse();
+                          if (mb >= 0) {
+                              int token = -100 - mb;
+                              boolean down = GLFW.glfwGetMouseButton(w, mb) == GLFW.GLFW_PRESS;
+                              boolean was = HELD.contains(token);
+                              if (down) HELD.add(token); else HELD.remove(token);
+                              if (down && !was && !screen) { m.toggle(); cfg.save(); }
+                          }
+                      }
+                      if (mc.player != null && mc.level != null) modules.tick();
+                  } catch (Throwable t) {
+                      failed = true;
+                      LoggerFactory.getLogger("BroClient").error("tick failed, client disabled", t);
                   }
-                  long w = Compat.window();
-                  if (w == 0L) return;
-                  boolean screen = Compat.hasScreen(mc);
-                  boolean open = pressed(w, GLFW.GLFW_KEY_RIGHT_SHIFT);
-                  if (open && !screen && loaded) { gui.prime(); mc.setScreen(gui); }
-                  for (Module m : modules.all()) {
-                      if (m.locked) continue;
-                      if (m.getKey() > 0) {
-                          boolean jp = pressed(w, m.getKey());
-                          if (jp && !screen) { m.toggle(); cfg.save(); }
-                      }
-                      int mb = m.getMouse();
-                      if (mb >= 0) {
-                          int token = -100 - mb;
-                          boolean down = GLFW.glfwGetMouseButton(w, mb) == GLFW.GLFW_PRESS;
-                          boolean was = HELD.contains(token);
-                          if (down) HELD.add(token); else HELD.remove(token);
-                          if (down && !was && !screen) { m.toggle(); cfg.save(); }
-                      }
-                  }
-                  if (mc.player != null && mc.level != null) modules.tick();
               }
 
               public static void hud(GuiGraphics g, float pt) {
-                  if (!ready) return;
-                  Minecraft mc = Minecraft.getInstance();
-                  refresh(mc);
-                  Anim.frame();
-                  Anim.enabled = ccfg.animations.get();
-                  if (mc.options == null || mc.options.hideGui || mc.player == null) return;
-                  modules.hud(g, pt);
+                  if (!ready || failed) return;
+                  try {
+                      Minecraft mc = Minecraft.getInstance();
+                      if (mc == null) return;
+                      refresh(mc);
+                      Anim.frame();
+                      Anim.enabled = ccfg.animations.get();
+                      if (mc.options == null || mc.options.hideGui || mc.player == null) return;
+                      modules.hud(g, pt);
+                  } catch (Throwable t) {
+                      LoggerFactory.getLogger("BroClient").error("hud failed", t);
+                  }
               }
 
               public static final class Config {
@@ -1208,9 +1346,9 @@ jobs:
               static final int W = 124, HEAD = 18, ROW = 16, SROW = 14, PICK = 58, MAXBODY = 236, TOP = 28;
               static final int PANEL = 0xF212121A, HEADER = 0xFF1B1B26, TXT = 0xFFECECF4, DIM = 0xFF8B8B9E, MUTE = 0xFF5C5C70;
               static final int MODULE = 0, SET = 1, BIND = 2, RESET = 3, PICKER = 4;
-              static final int[] TRACKED = buildTracked();
+              static final int[] TRACKED = tracked();
 
-              static int[] buildTracked() {
+              static int[] tracked() {
                   List<Integer> l = new ArrayList<>();
                   l.add(GLFW.GLFW_KEY_RIGHT_SHIFT); l.add(GLFW.GLFW_KEY_BACKSPACE);
                   l.add(GLFW.GLFW_KEY_ENTER); l.add(GLFW.GLFW_KEY_SPACE); l.add(GLFW.GLFW_KEY_DELETE);
@@ -1227,13 +1365,13 @@ jobs:
               final Set<Integer> keyWas = new HashSet<>();
               final Set<Integer> bindKeys = new HashSet<>();
               final Set<Integer> bindMouse = new HashSet<>();
-              Module listening;
+              Module listening, tip;
               Num slider; Panel sliderP;
               Color picker; int pickMode; Panel pickP;
               String search = "";
-              Module tip;
               long lastClick; Setting lastSet;
               float appear;
+              boolean wantClose;
 
               public Gui() { super(Component.literal("BroClient")); }
 
@@ -1261,7 +1399,9 @@ jobs:
                       float x = 12;
                       for (Cat c : Cat.values()) { Panel p = new Panel(c, x, TOP + 8); p.y = p.ty + 14; panels.add(p); x += W + 8; }
                   }
+                  for (Panel p : panels) build(p);
                   appear = 0;
+                  wantClose = false;
                   prime();
               }
 
@@ -1308,7 +1448,6 @@ jobs:
                   p.scrollT = Math.max(0, Math.min(max, p.scrollT));
                   p.scroll = Math.max(0, Math.min(max, p.scroll));
               }
-
               void primeBind() {
                   bindKeys.clear(); bindMouse.clear();
                   long w = Compat.window();
@@ -1351,7 +1490,7 @@ jobs:
                       boolean was = keyWas.contains(k);
                       if (down) keyWas.add(k); else keyWas.remove(k);
                       if (!down || was) continue;
-                      if (k == GLFW.GLFW_KEY_RIGHT_SHIFT) { Bro.cfg.save(); Minecraft.getInstance().setScreen(null); return; }
+                      if (k == GLFW.GLFW_KEY_RIGHT_SHIFT) { wantClose = true; return; }
                       if (k == GLFW.GLFW_KEY_BACKSPACE) { if (!search.isEmpty()) search = search.substring(0, search.length() - 1); continue; }
                       if (k == GLFW.GLFW_KEY_DELETE) { search = ""; continue; }
                       if (k == GLFW.GLFW_KEY_ENTER) {
@@ -1408,6 +1547,7 @@ jobs:
                       Draw.text(g, font, d, x + 8, y + 4, 0xFFC8C8D8);
                   }
                   g.pose().popMatrix();
+                  if (wantClose) { wantClose = false; Bro.cfg.save(); Minecraft.getInstance().setScreen(null); }
               }
 
               void panel(GuiGraphics g, Panel p, int mx, int my) {
@@ -1636,167 +1776,125 @@ jobs:
           }
           JAVA
 
-      - name: Resolve versions and write build files
-        run: |
-          set -e
-          cat > .gen/setup.py <<'PY'
-          import os, re, sys, urllib.request, xml.etree.ElementTree as ET
-          loader = os.environ.get('LOADER', 'neoforge')
-          mc = os.environ.get('MC', '1.21.11')
-
-          def versions(url):
-              with urllib.request.urlopen(url, timeout=90) as r:
-                  root = ET.fromstring(r.read())
-              return [v.text for v in root.iter('version') if v.text]
-
-          def key(v):
-              return [int(x) for x in re.findall(r'\d+', v)]
-
-          def pick(vs, pref):
-              f = [v for v in vs if v.startswith(pref)]
-              return sorted(f, key=key)[-1] if f else None
-
-          os.makedirs('src/main/resources/META-INF', exist_ok=True)
-          os.makedirs('src/main/java/bro/client', exist_ok=True)
-          open('gradle.properties', 'w').write('org.gradle.jvmargs=-Xmx3G\norg.gradle.daemon=false\n')
-
-          COMMON = ("group = 'bro'\nversion = '1.0.0'\n"
-                    "base { archivesName = 'broclient' }\n"
-                    "java.toolchain.languageVersion = JavaLanguageVersion.of(21)\n"
-                    "tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }\n")
-
-          if loader == 'neoforge':
-              nv = pick(versions('https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml'),
-                        mc.split('.', 1)[1] + '.')
-              if not nv:
-                  print('NeoForge has no builds for ' + mc); sys.exit(1)
-              pv = pick(versions('https://plugins.gradle.org/m2/net/neoforged/moddev/net.neoforged.moddev.gradle.plugin/maven-metadata.xml'), '2.')
-              if not pv:
-                  print('ModDevGradle not found'); sys.exit(1)
-              print('NeoForge ' + nv + ' / ModDevGradle ' + pv)
-              open('settings.gradle', 'w').write("rootProject.name = 'broclient'\n")
-              open('build.gradle', 'w').write(
-                  "buildscript {\n repositories { gradlePluginPortal(); maven { url = 'https://maven.neoforged.net/releases' } }\n"
-                  " dependencies { classpath 'net.neoforged.moddev:net.neoforged.moddev.gradle.plugin:" + pv + "' }\n}\n"
-                  "apply plugin: 'net.neoforged.moddev'\n" + COMMON +
-                  "neoForge {\n version = '" + nv + "'\n runs { client { client() } }\n}\n")
-              open('src/main/resources/META-INF/neoforge.mods.toml', 'w').write(
-                  'modLoader = "javafml"\nloaderVersion = "[1,)"\nlicense = "MIT"\n\n'
-                  '[[mods]]\nmodId = "broclient"\nversion = "1.0.0"\ndisplayName = "BroClient"\n'
-                  'description = "utility client"\n')
-              open('src/main/java/bro/client/Entry.java', 'w').write('''package bro.client;
+          cat > src/main/java/bro/client/ForgeBus.java <<'JAVA'
+          package bro.client;
 
           import net.minecraft.client.Minecraft;
           import net.minecraft.client.gui.GuiGraphics;
-          import net.neoforged.bus.api.IEventBus;
-          import net.neoforged.bus.api.SubscribeEvent;
-          import net.neoforged.fml.common.Mod;
-          import net.neoforged.neoforge.client.event.ClientTickEvent;
-          import net.neoforged.neoforge.client.event.RegisterGuiLayersEvent;
-          import net.neoforged.neoforge.common.NeoForge;
+          import org.slf4j.Logger;
           import org.slf4j.LoggerFactory;
 
           import java.lang.reflect.Method;
-          import java.lang.reflect.Proxy;
+          import java.util.function.Consumer;
 
-          @Mod("broclient")
-          public class Entry {
-              public Entry(IEventBus bus) {
-                  Bro.init();
-                  NeoForge.EVENT_BUS.register(this);
-                  bus.addListener(this::layers);
+          public final class ForgeBus {
+              private static final Logger LOG = LoggerFactory.getLogger("BroClient");
+              private static boolean installed, ticker;
+
+              public static void install() {
+                  if (installed) return;
+                  installed = true;
+                  if (!isClient()) { LOG.info("server side, skipping"); return; }
+
+                  Object bus = staticField("net.minecraftforge.common.MinecraftForge", "EVENT_BUS");
+                  if (bus == null) {
+                      LOG.error("MinecraftForge.EVENT_BUS not found");
+                      fallbackTicker();
+                      return;
+                  }
+                  boolean tick = false;
+                  for (String n : new String[]{
+                          "net.minecraftforge.client.event.ClientTickEvent$Post",
+                          "net.minecraftforge.event.TickEvent$ClientTickEvent$Post",
+                          "net.minecraftforge.client.event.ClientTickEvent$End"}) {
+                      if (listen(bus, n, ev -> Bro.tick(Minecraft.getInstance()))) { tick = true; LOG.info("tick hook: {}", n); break; }
+                  }
+                  if (!tick) { LOG.warn("no tick event found, using fallback ticker"); fallbackTicker(); }
+
+                  boolean hud = false;
+                  for (String n : new String[]{
+                          "net.minecraftforge.client.event.RenderGuiEvent$Post",
+                          "net.minecraftforge.client.event.RenderGuiOverlayEvent$Post"}) {
+                      if (listen(bus, n, ForgeBus::render)) { hud = true; LOG.info("hud hook: {}", n); break; }
+                  }
+                  if (!hud) LOG.warn("no HUD event found: ClickGUI works, overlay disabled");
               }
 
-              private void layers(RegisterGuiLayersEvent e) {
+              private static boolean isClient() {
                   try {
-                      Method target = null;
-                      for (Method m : e.getClass().getMethods()) {
-                          if (m.getParameterCount() != 2 || !m.getName().startsWith("register")) continue;
-                          if (!m.getParameterTypes()[1].isInterface()) continue;
-                          if (m.getParameterTypes()[0] == String.class) continue;
-                          if (m.getName().equals("registerAboveAll")) { target = m; break; }
-                          if (target == null) target = m;
-                      }
-                      if (target == null) {
-                          LoggerFactory.getLogger("BroClient").error("No GUI layer registration method found");
-                          return;
-                      }
-                      Class<?> idType = target.getParameterTypes()[0];
-                      Class<?> layerType = target.getParameterTypes()[1];
-                      Object id = makeId(idType);
-                      Object layer = Proxy.newProxyInstance(layerType.getClassLoader(), new Class<?>[]{layerType},
-                          (proxy, method, args) -> {
-                              String n = method.getName();
-                              if (n.equals("toString")) return "BroClientHud";
-                              if (n.equals("hashCode")) return System.identityHashCode(proxy);
-                              if (n.equals("equals")) return proxy == (args == null ? null : args[0]);
-                              if (args != null) for (Object o : args) {
-                                  if (o instanceof GuiGraphics gg) { Bro.hud(gg, 1.0f); return null; }
-                              }
-                              Class<?> rt = method.getReturnType();
-                              if (rt == boolean.class) return false;
-                              if (rt == int.class) return 0;
-                              if (rt == long.class) return 0L;
-                              if (rt == float.class) return 0f;
-                              if (rt == double.class) return 0d;
-                              return null;
-                          });
-                      target.invoke(e, id, layer);
-                      LoggerFactory.getLogger("BroClient").info("HUD layer registered via " + target.getName());
+                      Object dist = Class.forName("net.minecraftforge.fml.loading.FMLEnvironment").getField("dist").get(null);
+                      return String.valueOf(dist).toUpperCase().contains("CLIENT");
                   } catch (Throwable t) {
-                      LoggerFactory.getLogger("BroClient").error("HUD layer registration failed", t);
+                      try { Class.forName("net.minecraft.client.Minecraft"); return true; }
+                      catch (Throwable t2) { return false; }
                   }
               }
 
-              private static Object makeId(Class<?> t) throws Exception {
-                  try { return t.getMethod("fromNamespaceAndPath", String.class, String.class).invoke(null, "broclient", "hud"); } catch (Throwable ignored) {}
-                  try { return t.getMethod("parse", String.class).invoke(null, "broclient:hud"); } catch (Throwable ignored) {}
-                  try { return t.getConstructor(String.class, String.class).newInstance("broclient", "hud"); } catch (Throwable ignored) {}
-                  return t.getConstructor(String.class).newInstance("broclient:hud");
+              private static void render(Object ev) {
+                  try {
+                      for (Method m : ev.getClass().getMethods())
+                          if (m.getParameterCount() == 0 && m.getReturnType() == GuiGraphics.class) {
+                              Bro.hud((GuiGraphics) m.invoke(ev), 1.0f);
+                              return;
+                          }
+                  } catch (Throwable ignored) {}
               }
 
-              @SubscribeEvent public void tick(ClientTickEvent.Post e) { Bro.tick(Minecraft.getInstance()); }
-          }
-          ''')
-          else:
-              fv = pick(versions('https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml'), mc + '-')
-              if not fv:
-                  print('Forge has NO builds for ' + mc + '. Re-run with loader=neoforge.'); sys.exit(1)
-              gv = pick(versions('https://maven.minecraftforge.net/net/minecraftforge/gradle/ForgeGradle/maven-metadata.xml'), '6.0.')
-              if not gv:
-                  print('ForgeGradle not found'); sys.exit(1)
-              print('Forge ' + fv + ' / ForgeGradle ' + gv)
-              open('settings.gradle', 'w').write("rootProject.name = 'broclient'\n")
-              open('build.gradle', 'w').write(
-                  "buildscript {\n repositories { gradlePluginPortal(); mavenCentral(); maven { url = 'https://maven.minecraftforge.net/' } }\n"
-                  " dependencies { classpath 'net.minecraftforge.gradle:ForgeGradle:" + gv + "' }\n}\n"
-                  "apply plugin: 'net.minecraftforge.gradle'\n" + COMMON +
-                  "minecraft {\n mappings channel: 'official', version: '" + mc + "'\n copyIdeResources = true\n"
-                  " runs { client { workingDirectory project.file('run')\n  mods { broclient { source sourceSets.main } } } }\n}\n"
-                  "dependencies { minecraft 'net.minecraftforge:forge:" + fv + "' }\n")
-              open('src/main/resources/META-INF/mods.toml', 'w').write(
-                  'modLoader = "javafml"\nloaderVersion = "[1,)"\nlicense = "MIT"\n\n'
-                  '[[mods]]\nmodId = "broclient"\nversion = "1.0.0"\ndisplayName = "BroClient"\n'
-                  'description = "utility client"\n')
-              open('src/main/java/bro/client/Entry.java', 'w').write('''package bro.client;
+              private static boolean listen(Object bus, String className, Consumer<Object> handler) {
+                  try {
+                      Class<?> cls = Class.forName(className);
+                      for (Method m : bus.getClass().getMethods()) {
+                          if (!m.getName().equals("addListener") || m.getParameterCount() != 2) continue;
+                          Class<?>[] p = m.getParameterTypes();
+                          if (p[0] != Class.class || p[1] != Consumer.class) continue;
+                          m.invoke(bus, cls, handler);
+                          return true;
+                      }
+                  } catch (Throwable ignored) {}
+                  return false;
+              }
 
-          import net.minecraft.client.Minecraft;
-          import net.minecraftforge.common.MinecraftForge;
-          import net.minecraftforge.event.TickEvent;
-          import net.minecraftforge.eventbus.api.SubscribeEvent;
+              private static Object staticField(String cls, String field) {
+                  try { return Class.forName(cls).getField(field).get(null); }
+                  catch (Throwable t) { return null; }
+              }
+
+              private static void fallbackTicker() {
+                  if (ticker) return;
+                  ticker = true;
+                  Thread t = new Thread(() -> {
+                      Method exec = null;
+                      while (!Thread.currentThread().isInterrupted()) {
+                          try {
+                              Thread.sleep(50);
+                              Minecraft mc = Minecraft.getInstance();
+                              if (mc == null) continue;
+                              if (exec == null) for (Method m : mc.getClass().getMethods())
+                                  if (m.getName().equals("execute") && m.getParameterCount() == 1
+                                          && m.getParameterTypes()[0] == Runnable.class) { exec = m; break; }
+                              if (exec != null) exec.invoke(mc, (Runnable) () -> Bro.tick(mc));
+                          } catch (InterruptedException e) { return; }
+                          catch (Throwable ignored) {}
+                      }
+                  }, "BroClient-Ticker");
+                  t.setDaemon(true);
+                  t.start();
+              }
+          }
+          JAVA
+
+          cat > src/main/java/bro/client/Entry.java <<'JAVA'
+          package bro.client;
+
           import net.minecraftforge.fml.common.Mod;
 
           @Mod("broclient")
           public class Entry {
               public Entry() {
-                  Bro.init();
-                  MinecraftForge.EVENT_BUS.register(this);
+                  ForgeBus.install();
               }
-              @SubscribeEvent public void tick(TickEvent.ClientTickEvent.Post e) { Bro.tick(Minecraft.getInstance()); }
           }
-          ''')
-          PY
-          python3 .gen/setup.py
+          JAVA
 
       - name: Build
         run: gradle build --no-daemon --stacktrace
