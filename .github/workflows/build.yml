@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Prepare Forge build (official MDK)
+      - name: Prepare Forge build
         id: prep
         run: |
           set -e
@@ -87,7 +87,7 @@ jobs:
                   "buildscript {\n repositories { gradlePluginPortal(); mavenCentral(); maven { url = 'https://maven.minecraftforge.net/' } }\n"
                   " dependencies { classpath 'net.minecraftforge.gradle:ForgeGradle:" + fg + "' }\n}\n"
                   "apply plugin: 'net.minecraftforge.gradle'\n"
-                  "group = 'bro'\nversion = '1.0.0'\nbase { archivesName = 'broclient' }\n"
+                  "group = 'bro'\nversion = '1.0.0'\n"
                   "java.toolchain.languageVersion = JavaLanguageVersion.of(21)\n"
                   "tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }\n"
                   "minecraft {\n mappings channel: 'official', version: '" + mc + "'\n copyIdeResources = true\n"
@@ -108,6 +108,10 @@ jobs:
           props['org.gradle.jvmargs'] = '-Xmx4G'
           props['org.gradle.daemon'] = 'false'
           open('gradle.properties', 'w', encoding='utf-8').write('\n'.join(k + '=' + v for k, v in props.items()) + '\n')
+
+          with open('build.gradle', 'a', encoding='utf-8') as f:
+              f.write("\nbase { archivesName = 'broclient' }\n")
+              f.write("tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }\n")
 
           shutil.rmtree('src', ignore_errors=True)
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
@@ -143,6 +147,16 @@ jobs:
           authors = "bro"
           description = "utility client"
           TOML
+
+          cat > src/main/resources/pack.mcmeta <<'JSON'
+          {
+            "pack": {
+              "description": "BroClient",
+              "pack_format": 64,
+              "supported_formats": { "min_inclusive": 1, "max_inclusive": 999 }
+            }
+          }
+          JSON
 
           cat > src/main/java/bro/client/Util.java <<'JAVA'
           package bro.client;
@@ -1784,74 +1798,247 @@ jobs:
           import org.slf4j.Logger;
           import org.slf4j.LoggerFactory;
 
+          import java.io.File;
           import java.lang.reflect.Method;
+          import java.lang.reflect.Proxy;
+          import java.net.URI;
+          import java.net.URL;
+          import java.util.ArrayList;
+          import java.util.Arrays;
+          import java.util.Enumeration;
+          import java.util.LinkedHashSet;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.Optional;
+          import java.util.Set;
+          import java.util.concurrent.ConcurrentHashMap;
           import java.util.function.Consumer;
+          import java.util.jar.JarEntry;
+          import java.util.jar.JarFile;
 
           public final class ForgeBus {
               private static final Logger LOG = LoggerFactory.getLogger("BroClient");
+              private static final Map<Class<?>, Optional<Method>> GG = new ConcurrentHashMap<>();
               private static boolean installed, ticker;
+              private static Method reg;
+              private static long lastHud;
+              private static List<String> all;
 
               public static void install() {
                   if (installed) return;
                   installed = true;
-                  if (!isClient()) { LOG.info("server side, skipping"); return; }
+                  if (!isClient()) { LOG.info("server side, skip"); return; }
 
                   Object bus = staticField("net.minecraftforge.common.MinecraftForge", "EVENT_BUS");
-                  if (bus == null) {
-                      LOG.error("MinecraftForge.EVENT_BUS not found");
+                  if (bus == null) { LOG.error("EVENT_BUS not found"); fallbackTicker(); return; }
+                  LOG.info("bus = {}", bus.getClass().getName());
+                  reg = findReg(bus);
+                  if (reg == null) {
+                      for (Method m : bus.getClass().getMethods())
+                          if (m.getName().toLowerCase().contains("listen") || m.getName().equals("register"))
+                              LOG.info("bus.{}{}", m.getName(), Arrays.toString(m.getParameterTypes()));
+                      LOG.error("no addListener(Class,Consumer)");
                       fallbackTicker();
                       return;
                   }
-                  boolean tick = false;
-                  for (String n : new String[]{
-                          "net.minecraftforge.client.event.ClientTickEvent$Post",
-                          "net.minecraftforge.event.TickEvent$ClientTickEvent$Post",
-                          "net.minecraftforge.client.event.ClientTickEvent$End"}) {
-                      if (listen(bus, n, ev -> Bro.tick(Minecraft.getInstance()))) { tick = true; LOG.info("tick hook: {}", n); break; }
-                  }
-                  if (!tick) { LOG.warn("no tick event found, using fallback ticker"); fallbackTicker(); }
 
-                  boolean hud = false;
-                  for (String n : new String[]{
-                          "net.minecraftforge.client.event.RenderGuiEvent$Post",
-                          "net.minecraftforge.client.event.RenderGuiOverlayEvent$Post"}) {
-                      if (listen(bus, n, ForgeBus::render)) { hud = true; LOG.info("hud hook: {}", n); break; }
-                  }
-                  if (!hud) LOG.warn("no HUD event found: ClickGUI works, overlay disabled");
+                  Set<String> tickC = new LinkedHashSet<>();
+                  tickC.add("net.minecraftforge.client.event.ClientTickEvent$Post");
+                  tickC.add("net.minecraftforge.event.TickEvent$ClientTickEvent$Post");
+                  for (String c : scan("TickEvent")) if (c.contains("Client") && (c.endsWith("$Post") || c.endsWith("$End"))) tickC.add(c);
+                  String tick = null;
+                  for (String n : tickC) if (listen(bus, n, ev -> Bro.tick(Minecraft.getInstance()))) { tick = n; break; }
+                  if (tick != null) LOG.info("tick hook: {}", tick);
+                  else { LOG.warn("no tick hook, fallback ticker"); fallbackTicker(); }
+
+                  Set<String> hudC = new LinkedHashSet<>();
+                  hudC.add("net.minecraftforge.client.event.RenderGuiEvent$Post");
+                  hudC.add("net.minecraftforge.client.event.RenderGuiOverlayEvent$Post");
+                  for (String c : scan("Gui")) if (c.startsWith("net.minecraftforge.client.event.") && c.endsWith("$Post")) hudC.add(c);
+                  for (String c : scan("Render")) if (c.startsWith("net.minecraftforge.client.event.") && c.endsWith("$Post")) hudC.add(c);
+                  int n = 0;
+                  for (String c : hudC) { if (n >= 40) break; if (listen(bus, c, ForgeBus::render)) n++; }
+                  LOG.info("gui hooks registered: {}", n);
+                  hookLayers();
               }
 
-              private static boolean isClient() {
-                  try {
-                      Object dist = Class.forName("net.minecraftforge.fml.loading.FMLEnvironment").getField("dist").get(null);
-                      return String.valueOf(dist).toUpperCase().contains("CLIENT");
-                  } catch (Throwable t) {
-                      try { Class.forName("net.minecraft.client.Minecraft"); return true; }
-                      catch (Throwable t2) { return false; }
+              private static Method findReg(Object bus) {
+                  for (Method m : bus.getClass().getMethods()) {
+                      if (!m.getName().equals("addListener") || m.getParameterCount() != 2) continue;
+                      Class<?>[] p = m.getParameterTypes();
+                      if (p[0] == Class.class && p[1].isAssignableFrom(Consumer.class)) return m;
                   }
-              }
-
-              private static void render(Object ev) {
-                  try {
-                      for (Method m : ev.getClass().getMethods())
-                          if (m.getParameterCount() == 0 && m.getReturnType() == GuiGraphics.class) {
-                              Bro.hud((GuiGraphics) m.invoke(ev), 1.0f);
-                              return;
-                          }
-                  } catch (Throwable ignored) {}
+                  return null;
               }
 
               private static boolean listen(Object bus, String className, Consumer<Object> handler) {
                   try {
                       Class<?> cls = Class.forName(className);
-                      for (Method m : bus.getClass().getMethods()) {
-                          if (!m.getName().equals("addListener") || m.getParameterCount() != 2) continue;
-                          Class<?>[] p = m.getParameterTypes();
-                          if (p[0] != Class.class || p[1] != Consumer.class) continue;
-                          m.invoke(bus, cls, handler);
-                          return true;
-                      }
+                      reg.invoke(bus, cls, handler);
+                      return true;
+                  } catch (ClassNotFoundException e) {
+                      return false;
+                  } catch (Throwable t) {
+                      LOG.warn("listen {} failed: {}", className, t.toString());
+                      return false;
+                  }
+              }
+
+              private static void render(Object ev) {
+                  if (ev == null) return;
+                  Optional<Method> om = GG.computeIfAbsent(ev.getClass(), c -> {
+                      for (Method m : c.getMethods())
+                          if (m.getParameterCount() == 0 && m.getReturnType() == GuiGraphics.class) return Optional.of(m);
+                      return Optional.empty();
+                  });
+                  if (om.isEmpty()) return;
+                  long now = System.nanoTime();
+                  if (now - lastHud < 2000000L) return;
+                  try {
+                      GuiGraphics g = (GuiGraphics) om.get().invoke(ev);
+                      if (g != null) { lastHud = now; Bro.hud(g, 1.0f); }
                   } catch (Throwable ignored) {}
-                  return false;
+              }
+
+              private static void hudOnce(GuiGraphics g) {
+                  long now = System.nanoTime();
+                  if (now - lastHud < 2000000L) return;
+                  lastHud = now;
+                  Bro.hud(g, 1.0f);
+              }
+
+              private static void hookLayers() {
+                  Object mb = modBus();
+                  if (mb == null) { LOG.info("mod bus not reachable"); return; }
+                  Method r = findReg(mb);
+                  if (r == null) { LOG.info("mod bus has no addListener"); return; }
+                  try {
+                      Class<?> ev = Class.forName("net.minecraftforge.client.event.RegisterGuiLayersEvent");
+                      Consumer<Object> h = ForgeBus::registerLayer;
+                      r.invoke(mb, ev, h);
+                      LOG.info("layers event hooked");
+                  } catch (Throwable t) {
+                      LOG.info("no layers event");
+                  }
+              }
+
+              private static Object modBus() {
+                  try {
+                      Class<?> c = Class.forName("net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext");
+                      Object ctx = c.getMethod("get").invoke(null);
+                      for (Method m : c.getMethods())
+                          if (m.getParameterCount() == 0 && m.getName().toLowerCase().contains("bus")) return m.invoke(ctx);
+                  } catch (Throwable ignored) {}
+                  try {
+                      Object list = Class.forName("net.minecraftforge.fml.ModList").getMethod("get").invoke(null);
+                      Object opt = list.getClass().getMethod("getModContainerById", String.class).invoke(list, "broclient");
+                      Object cont = opt.getClass().getMethod("orElse", Object.class).invoke(opt, (Object) null);
+                      if (cont != null) for (Method m : cont.getClass().getMethods())
+                          if (m.getParameterCount() == 0 && m.getName().toLowerCase().contains("eventbus")) return m.invoke(cont);
+                  } catch (Throwable ignored) {}
+                  return null;
+              }
+
+              private static void registerLayer(Object e) {
+                  try {
+                      Method target = null;
+                      for (Method m : e.getClass().getMethods()) {
+                          if (m.getParameterCount() != 2 || !m.getName().startsWith("register")) continue;
+                          if (!m.getParameterTypes()[1].isInterface()) continue;
+                          if (m.getParameterTypes()[0] == String.class) continue;
+                          if (m.getName().equals("registerAboveAll")) { target = m; break; }
+                          if (target == null) target = m;
+                      }
+                      if (target == null) { LOG.warn("no layer register method"); return; }
+                      Class<?> idType = target.getParameterTypes()[0];
+                      Class<?> layerType = target.getParameterTypes()[1];
+                      Object id = makeId(idType);
+                      Object layer = Proxy.newProxyInstance(layerType.getClassLoader(), new Class<?>[]{layerType}, (p, m, args) -> {
+                          String nm = m.getName();
+                          if (nm.equals("toString")) return "BroClientHud";
+                          if (nm.equals("hashCode")) return System.identityHashCode(p);
+                          if (nm.equals("equals")) return p == (args == null ? null : args[0]);
+                          if (args != null) for (Object o : args) if (o instanceof GuiGraphics gg) { hudOnce(gg); return null; }
+                          Class<?> rt = m.getReturnType();
+                          if (rt == boolean.class) return false;
+                          if (rt == int.class) return 0;
+                          if (rt == long.class) return 0L;
+                          if (rt == float.class) return 0f;
+                          if (rt == double.class) return 0d;
+                          return null;
+                      });
+                      target.invoke(e, id, layer);
+                      LOG.info("HUD layer registered via {}", target.getName());
+                  } catch (Throwable t) {
+                      LOG.warn("layer registration failed: {}", t.toString());
+                  }
+              }
+
+              private static Object makeId(Class<?> t) throws Exception {
+                  try { return t.getMethod("fromNamespaceAndPath", String.class, String.class).invoke(null, "broclient", "hud"); } catch (Throwable ignored) {}
+                  try { return t.getMethod("parse", String.class).invoke(null, "broclient:hud"); } catch (Throwable ignored) {}
+                  try { return t.getConstructor(String.class, String.class).newInstance("broclient", "hud"); } catch (Throwable ignored) {}
+                  return t.getConstructor(String.class).newInstance("broclient:hud");
+              }
+
+              private static List<String> scan(String key) {
+                  List<String> out = new ArrayList<>();
+                  for (String cn : classes()) if (cn.contains(key)) out.add(cn);
+                  LOG.info("scan '{}' -> {}", key, out.size());
+                  return out;
+              }
+
+              private static List<String> classes() {
+                  if (all != null) return all;
+                  all = new ArrayList<>();
+                  for (File f : jars()) {
+                      try (JarFile jf = new JarFile(f)) {
+                          Enumeration<JarEntry> e = jf.entries();
+                          while (e.hasMoreElements()) {
+                              String nm = e.nextElement().getName();
+                              if (nm.endsWith(".class")) all.add(nm.substring(0, nm.length() - 6).replace('/', '.'));
+                          }
+                      } catch (Throwable ignored) {}
+                  }
+                  LOG.info("forge classes: {}", all.size());
+                  return all;
+              }
+
+              private static List<File> jars() {
+                  List<File> out = new ArrayList<>();
+                  try {
+                      URL loc = Class.forName("net.minecraftforge.common.MinecraftForge")
+                              .getProtectionDomain().getCodeSource().getLocation();
+                      add(out, loc == null ? null : loc.toString());
+                  } catch (Throwable ignored) {}
+                  try {
+                      URL r = ForgeBus.class.getClassLoader().getResource("net/minecraftforge/common/MinecraftForge.class");
+                      add(out, r == null ? null : r.toString());
+                  } catch (Throwable ignored) {}
+                  return out;
+              }
+
+              private static void add(List<File> out, String s) {
+                  if (s == null) return;
+                  try {
+                      int i = s.indexOf("file:");
+                      if (i < 0) return;
+                      s = s.substring(i);
+                      int b = s.indexOf("!");
+                      if (b > 0) s = s.substring(0, b);
+                      File f = new File(new URI(s));
+                      if (f.isFile() && !out.contains(f)) out.add(f);
+                  } catch (Throwable ignored) {}
+              }
+
+              private static boolean isClient() {
+                  try {
+                      Object d = Class.forName("net.minecraftforge.fml.loading.FMLEnvironment").getField("dist").get(null);
+                      return String.valueOf(d).toUpperCase().contains("CLIENT");
+                  } catch (Throwable t) {
+                      try { Class.forName("net.minecraft.client.Minecraft"); return true; }
+                      catch (Throwable t2) { return false; }
+                  }
               }
 
               private static Object staticField(String cls, String field) {
