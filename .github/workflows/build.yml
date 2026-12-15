@@ -41,6 +41,7 @@ jobs:
           import net.minecraft.client.Minecraft;
           import net.minecraft.client.gui.Font;
           import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.client.gui.screens.Screen;
           import net.minecraft.util.Mth;
           import net.minecraft.world.entity.Entity;
           import net.minecraft.world.entity.LivingEntity;
@@ -53,6 +54,7 @@ jobs:
           import net.minecraft.world.phys.AABB;
           import net.minecraft.world.phys.HitResult;
           import net.minecraft.world.phys.Vec3;
+          import org.lwjgl.glfw.GLFW;
 
           import java.lang.reflect.Field;
           import java.lang.reflect.Method;
@@ -115,10 +117,12 @@ jobs:
                       else g.enableScissor((int) (x * scale), (int) (y * scale), (int) ((x + w) * scale), (int) ((y + h) * scale));
                   }
                   public static void unscissor(GuiGraphics g) { g.disableScissor(); }
-                  public static int hsv(float h, float s, float v) { return 0xFF000000 | (java.awt.Color.HSBtoRGB(h % 1f, clamp(s), clamp(v)) & 0xFFFFFF); }
+                  public static int hsv(float h, float s, float v) {
+                      return 0xFF000000 | (java.awt.Color.HSBtoRGB(h % 1f, Anim.clamp(s), Anim.clamp(v)) & 0xFFFFFF);
+                  }
                   public static float[] toHsv(int rgb) { return java.awt.Color.RGBtoHSB((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, null); }
                   public static int mix(int a, int b, float t) {
-                      t = clamp(t);
+                      t = Anim.clamp(t);
                       int r = (int) (((a >> 16) & 255) + (((b >> 16) & 255) - ((a >> 16) & 255)) * t);
                       int gg = (int) (((a >> 8) & 255) + (((b >> 8) & 255) - ((a >> 8) & 255)) * t);
                       int bb = (int) ((a & 255) + ((b & 255) - (a & 255)) * t);
@@ -128,11 +132,13 @@ jobs:
 
               public static final class Compat {
                   public static final List<String> LOG = new ArrayList<>();
-                  private static boolean init;
-                  private static Method mFov, mRange, mSelect, mLook, mUp;
-                  private static Field fSelected, fInvuln;
+                  private static boolean init, screenScanned, camScanned, winScanned;
+                  private static Method mFov, mRange, mSelect, mCamPos, mScreen, mWindow;
+                  private static Field fSelected, fInvuln, fHurt, fScreen, fWindow;
+
                   private static void ok(String s) { LOG.add("+ " + s); }
                   private static void no(String s) { LOG.add("- " + s + " (fallback)"); }
+
                   private static void ensure() {
                       if (init) return;
                       Minecraft m = Minecraft.getInstance();
@@ -156,11 +162,92 @@ jobs:
                           catch (Throwable t2) { no("inventory select"); }
                       }
                       try { fInvuln = Entity.class.getField("invulnerableTime"); ok("invulnerableTime"); }
-                      catch (Throwable t) { no("invulnerableTime -> hurtTime"); }
-                      try { mLook = Camera.class.getMethod("getLookVector"); mUp = Camera.class.getMethod("getUpVector"); ok("Camera basis"); }
-                      catch (Throwable t) { no("Camera basis -> rotation math"); }
+                      catch (Throwable t) { no("invulnerableTime"); }
+                      try { fHurt = LivingEntity.class.getField("hurtTime"); ok("hurtTime"); }
+                      catch (Throwable t) { no("hurtTime"); }
                   }
-                  public static List<String> report() { ensure(); return LOG; }
+
+                  public static List<String> report() {
+                      ensure(); window(); hasScreen(Minecraft.getInstance()); camPos(1f);
+                      return LOG;
+                  }
+
+                  public static long window() {
+                      long w = GLFW.glfwGetCurrentContext();
+                      if (w != 0L) return w;
+                      if (!winScanned) {
+                          winScanned = true;
+                          try {
+                              Object win = Minecraft.getInstance().getWindow();
+                              for (Method x : win.getClass().getMethods()) {
+                                  if (x.getParameterCount() == 0 && x.getReturnType() == long.class) {
+                                      x.setAccessible(true); mWindow = x; ok("Window handle via " + x.getName()); break;
+                                  }
+                              }
+                              if (mWindow == null) for (Field f : win.getClass().getDeclaredFields()) {
+                                  if (f.getType() == long.class) { f.setAccessible(true); fWindow = f; ok("Window field " + f.getName()); break; }
+                              }
+                          } catch (Throwable t) { no("window handle"); }
+                      }
+                      try {
+                          Object win = Minecraft.getInstance().getWindow();
+                          if (mWindow != null) return ((Number) mWindow.invoke(win)).longValue();
+                          if (fWindow != null) return fWindow.getLong(win);
+                      } catch (Throwable ignored) {}
+                      return 0L;
+                  }
+
+                  public static boolean keyDown(int key) {
+                      long w = window();
+                      return w != 0L && GLFW.glfwGetKey(w, key) == GLFW.GLFW_PRESS;
+                  }
+
+                  public static boolean shiftDown() {
+                      return keyDown(GLFW.GLFW_KEY_LEFT_SHIFT) || keyDown(GLFW.GLFW_KEY_RIGHT_SHIFT);
+                  }
+
+                  public static boolean hasScreen(Minecraft m) {
+                      if (!screenScanned) {
+                          screenScanned = true;
+                          try {
+                              for (Field f : Minecraft.class.getDeclaredFields()) {
+                                  if (f.getType() == Screen.class) { f.setAccessible(true); fScreen = f; ok("screen field " + f.getName()); break; }
+                              }
+                              if (fScreen == null) for (Method x : Minecraft.class.getDeclaredMethods()) {
+                                  if (x.getParameterCount() == 0 && x.getReturnType() == Screen.class) {
+                                      x.setAccessible(true); mScreen = x; ok("screen getter " + x.getName()); break;
+                                  }
+                              }
+                              if (fScreen == null && mScreen == null) no("screen accessor -> gui timestamp");
+                          } catch (Throwable t) { no("screen accessor"); }
+                      }
+                      try {
+                          if (fScreen != null) return fScreen.get(m) != null;
+                          if (mScreen != null) return mScreen.invoke(m) != null;
+                      } catch (Throwable ignored) {}
+                      return System.currentTimeMillis() - Gui.lastRender < 250L;
+                  }
+
+                  public static Vec3 camPos(float pt) {
+                      Minecraft m = Minecraft.getInstance();
+                      if (!camScanned) {
+                          camScanned = true;
+                          try {
+                              for (Method x : Camera.class.getMethods()) {
+                                  if (x.getParameterCount() == 0 && x.getReturnType() == Vec3.class
+                                          && x.getName().toLowerCase().contains("pos")) {
+                                      x.setAccessible(true); mCamPos = x; ok("Camera pos via " + x.getName()); break;
+                                  }
+                              }
+                              if (mCamPos == null) no("Camera pos -> player eye");
+                          } catch (Throwable t) { no("Camera pos"); }
+                      }
+                      if (mCamPos != null) try {
+                          return (Vec3) mCamPos.invoke(m.gameRenderer.getMainCamera());
+                      } catch (Throwable ignored) {}
+                      return m.player != null ? m.player.getEyePosition(pt) : Vec3.ZERO;
+                  }
+
                   public static double fov(float pt) {
                       ensure();
                       Minecraft m = Minecraft.getInstance();
@@ -172,37 +259,35 @@ jobs:
                       if (m.player != null && m.player.isSprinting()) b *= 1.075;
                       return b;
                   }
+
                   public static Vec3[] basis(float pt) {
-                      ensure();
                       Minecraft m = Minecraft.getInstance();
-                      Camera cam = m.gameRenderer.getMainCamera();
-                      if (mLook != null && mUp != null) try {
-                          Vec3 f = ((Vec3) mLook.invoke(cam)).normalize();
-                          Vec3 u = ((Vec3) mUp.invoke(cam)).normalize();
-                          Vec3 r = f.cross(u).normalize();
-                          return new Vec3[]{f, r, r.cross(f).normalize()};
-                      } catch (Throwable ignored) {}
-                      Entity v = cam.getEntity() != null ? cam.getEntity() : m.player;
+                      Entity v = m.player;
                       if (v == null) return null;
                       double yr = Math.toRadians(v.getViewYRot(pt)), pr = Math.toRadians(v.getViewXRot(pt));
                       double cy = Math.cos(yr), sy = Math.sin(yr), cp = Math.cos(pr), sp = Math.sin(pr);
                       return new Vec3[]{new Vec3(-sy * cp, -sp, cy * cp), new Vec3(-cy, 0, -sy), new Vec3(-sy * sp, cp, cy * sp)};
                   }
+
                   public static double reach(Player p) {
                       ensure();
                       if (mRange != null) try { return ((Number) mRange.invoke(p)).doubleValue(); } catch (Throwable ignored) {}
                       return 3.0;
                   }
+
                   public static void select(Inventory inv, int slot) {
                       ensure();
                       if (mSelect != null) try { mSelect.invoke(inv, slot); return; } catch (Throwable ignored) {}
                       if (fSelected != null) try { fSelected.setInt(inv, slot); } catch (Throwable ignored) {}
                   }
+
                   public static int invuln(Entity e) {
                       ensure();
                       if (fInvuln != null) try { return fInvuln.getInt(e); } catch (Throwable ignored) {}
-                      return e.hurtTime;
+                      if (fHurt != null) try { return fHurt.getInt(e); } catch (Throwable ignored) {}
+                      return 0;
                   }
+
                   public static int ping() {
                       Minecraft m = Minecraft.getInstance();
                       if (m.getConnection() == null || m.player == null) return 0;
@@ -262,7 +347,7 @@ jobs:
                       Minecraft m = Minecraft.getInstance();
                       Vec3[] b = Compat.basis(pt);
                       if (b == null) return o;
-                      Vec3 d = world.subtract(m.gameRenderer.getMainCamera().getPosition());
+                      Vec3 d = world.subtract(Compat.camPos(pt));
                       double depth = d.dot(b[0]);
                       o.depth = depth;
                       if (depth <= 0.03) return o;
@@ -512,7 +597,6 @@ jobs:
           import bro.client.Module.Cat;
           import bro.client.Setting.*;
           import bro.client.Util.*;
-          import net.minecraft.client.Minecraft;
           import net.minecraft.client.gui.GuiGraphics;
           import net.minecraft.core.component.DataComponents;
           import net.minecraft.world.InteractionHand;
@@ -631,7 +715,7 @@ jobs:
                   final Mode aim = mode("Aim point", "Head", "Head", "Closest", "Body");
                   public AimAssist() { super("AimAssist", "Плавно доводит прицел до цели", Cat.COMBAT, -1); }
                   @Override public void onTick() {
-                      if (mc.currentScreen != null) return;
+                      if (Compat.hasScreen(mc)) return;
                       if (trigger.is("Attacking") && !mc.options.keyAttack.isDown()) return;
                       if (trigger.is("Using") && !mc.options.keyUse.isDown()) return;
                       LivingEntity best = null; float ba = fov.f();
@@ -662,7 +746,7 @@ jobs:
                   public TriggerBot() { super("TriggerBot", "Бьёт, когда прицел реально на цели", Cat.COMBAT, -1); }
                   @Override public void onTick() {
                       if (cd > 0) cd--;
-                      if (mc.currentScreen != null || cd > 0) return;
+                      if (Compat.hasScreen(mc) || cd > 0) return;
                       if (!(mc.hitResult instanceof EntityHitResult ehr)) return;
                       if (!(ehr.getEntity() instanceof LivingEntity le) || !le.isAlive() || le.isSpectator()) return;
                       if (le instanceof Player && !players.get()) return;
@@ -799,7 +883,7 @@ jobs:
                       }
                       if (info.get()) {
                           Draw.text(g, f, String.format("§7XYZ §f%.1f %.1f %.1f", mc.player.getX(), mc.player.getY(), mc.player.getZ()), 5, sh - 12, 0xFFDDDDDD);
-                          Draw.text(g, f, "§7fps §f" + Minecraft.getFps() + " §7ping §f" + Compat.ping(), 5, sh - 23, 0xFFAAAAAA);
+                          Draw.text(g, f, "§7fps §f" + mc.getFps() + " §7ping §f" + Compat.ping(), 5, sh - 23, 0xFFAAAAAA);
                       }
                       if (targetHud.get() && killAura != null && killAura.target != null) {
                           var t = killAura.target;
@@ -945,7 +1029,8 @@ jobs:
                           var log = LoggerFactory.getLogger("BroClient");
                           log.info("=== BroClient diagnostics ===");
                           for (String s : Compat.report()) log.info(s);
-                          log.info("ping={} reach={}", Compat.ping(), mc.player != null ? Compat.reach(mc.player) : -1);
+                          log.info("window={} ping={} reach={}", Compat.window(), Compat.ping(),
+                                  mc.player != null ? Compat.reach(mc.player) : -1);
                           Notify.push("Отчёт в latest.log");
                       });
                   }
@@ -957,6 +1042,7 @@ jobs:
           package bro.client;
 
           import bro.client.Util.Anim;
+          import bro.client.Util.Compat;
           import com.google.gson.*;
           import net.minecraft.client.Minecraft;
           import net.minecraft.client.gui.GuiGraphics;
@@ -988,10 +1074,7 @@ jobs:
 
               public static int accent() { return ccfg == null ? 0xFF7A5CFF : ccfg.accent.get(); }
 
-              private static void refresh(Minecraft mc) {
-                  Module.mc = mc;
-                  Util.mc = mc;
-              }
+              private static void refresh(Minecraft mc) { Module.mc = mc; Util.mc = mc; }
 
               private static boolean pressed(long w, int key) {
                   boolean now = GLFW.glfwGetKey(w, key) == GLFW.GLFW_PRESS;
@@ -1013,14 +1096,16 @@ jobs:
                           cfg.save();
                       }
                   }
-                  long w = mc.getWindow().getHandle();
+                  long w = Compat.window();
+                  if (w == 0L) return;
+                  boolean screen = Compat.hasScreen(mc);
                   boolean open = pressed(w, GLFW.GLFW_KEY_RIGHT_SHIFT);
-                  if (open && mc.currentScreen == null && loaded) mc.setScreen(gui);
+                  if (open && !screen && loaded) { gui.prime(); mc.setScreen(gui); }
                   for (Module m : modules.all()) {
                       if (m.locked) continue;
                       if (m.getKey() > 0) {
                           boolean jp = pressed(w, m.getKey());
-                          if (jp && mc.currentScreen == null) { m.toggle(); cfg.save(); }
+                          if (jp && !screen) { m.toggle(); cfg.save(); }
                       }
                       int mb = m.getMouse();
                       if (mb >= 0) {
@@ -1028,7 +1113,7 @@ jobs:
                           boolean down = GLFW.glfwGetMouseButton(w, mb) == GLFW.GLFW_PRESS;
                           boolean was = HELD.contains(token);
                           if (down) HELD.add(token); else HELD.remove(token);
-                          if (down && !was && mc.currentScreen == null) { m.toggle(); cfg.save(); }
+                          if (down && !was && !screen) { m.toggle(); cfg.save(); }
                       }
                   }
                   if (mc.player != null && mc.level != null) modules.tick();
@@ -1107,7 +1192,9 @@ jobs:
           import bro.client.Module.Cat;
           import bro.client.Setting.*;
           import bro.client.Util.Anim;
+          import bro.client.Util.Compat;
           import bro.client.Util.Draw;
+          import net.minecraft.client.Minecraft;
           import net.minecraft.client.gui.GuiGraphics;
           import net.minecraft.client.gui.screens.Screen;
           import net.minecraft.network.chat.Component;
@@ -1116,12 +1203,30 @@ jobs:
           import java.util.*;
 
           public class Gui extends Screen {
+              public static long lastRender;
+
               static final int W = 124, HEAD = 18, ROW = 16, SROW = 14, PICK = 58, MAXBODY = 236, TOP = 28;
               static final int PANEL = 0xF212121A, HEADER = 0xFF1B1B26, TXT = 0xFFECECF4, DIM = 0xFF8B8B9E, MUTE = 0xFF5C5C70;
               static final int MODULE = 0, SET = 1, BIND = 2, RESET = 3, PICKER = 4;
+              static final int[] TRACKED = buildTracked();
+
+              static int[] buildTracked() {
+                  List<Integer> l = new ArrayList<>();
+                  l.add(GLFW.GLFW_KEY_RIGHT_SHIFT); l.add(GLFW.GLFW_KEY_BACKSPACE);
+                  l.add(GLFW.GLFW_KEY_ENTER); l.add(GLFW.GLFW_KEY_SPACE); l.add(GLFW.GLFW_KEY_DELETE);
+                  for (int k = GLFW.GLFW_KEY_A; k <= GLFW.GLFW_KEY_Z; k++) l.add(k);
+                  for (int k = GLFW.GLFW_KEY_0; k <= GLFW.GLFW_KEY_9; k++) l.add(k);
+                  int[] a = new int[l.size()];
+                  for (int i = 0; i < a.length; i++) a[i] = l.get(i);
+                  return a;
+              }
 
               final List<Panel> panels = new ArrayList<>();
               final Map<Panel, List<Row>> layout = new IdentityHashMap<>();
+              final boolean[] mouseWas = new boolean[3];
+              final Set<Integer> keyWas = new HashSet<>();
+              final Set<Integer> bindKeys = new HashSet<>();
+              final Set<Integer> bindMouse = new HashSet<>();
               Module listening;
               Num slider; Panel sliderP;
               Color picker; int pickMode; Panel pickP;
@@ -1143,11 +1248,13 @@ jobs:
                   Row(int t, int y, int h, Module m, Setting s) { type = t; this.y = y; this.h = h; this.m = m; this.s = s; }
               }
 
-              float sc() { return Bro.ccfg.uiScale.f(); }
-              int vw() { return (int) (width / sc()); }
-              int vh() { return (int) (height / sc()); }
-              int acc() { return Bro.accent(); }
-              boolean sh() { return Bro.ccfg.shadows.get(); }
+              public void prime() {
+                  long w = Compat.window();
+                  keyWas.clear();
+                  if (w == 0L) return;
+                  for (int k : TRACKED) if (GLFW.glfwGetKey(w, k) == GLFW.GLFW_PRESS) keyWas.add(k);
+                  for (int b = 0; b < 3; b++) mouseWas[b] = GLFW.glfwGetMouseButton(w, b) == GLFW.GLFW_PRESS;
+              }
 
               @Override protected void init() {
                   if (panels.isEmpty()) {
@@ -1155,7 +1262,14 @@ jobs:
                       for (Cat c : Cat.values()) { Panel p = new Panel(c, x, TOP + 8); p.y = p.ty + 14; panels.add(p); x += W + 8; }
                   }
                   appear = 0;
+                  prime();
               }
+
+              float sc() { return Bro.ccfg.uiScale.f(); }
+              int vw() { return (int) (width / sc()); }
+              int vh() { return (int) (height / sc()); }
+              int acc() { return Bro.accent(); }
+              boolean sh() { return Bro.ccfg.shadows.get(); }
 
               boolean match(Module m) {
                   if (search.isEmpty()) return true;
@@ -1195,17 +1309,75 @@ jobs:
                   p.scroll = Math.max(0, Math.min(max, p.scroll));
               }
 
+              void primeBind() {
+                  bindKeys.clear(); bindMouse.clear();
+                  long w = Compat.window();
+                  if (w == 0L) return;
+                  for (int k = 32; k <= 348; k++) if (GLFW.glfwGetKey(w, k) == GLFW.GLFW_PRESS) bindKeys.add(k);
+                  for (int b = 0; b < 8; b++) if (GLFW.glfwGetMouseButton(w, b) == GLFW.GLFW_PRESS) bindMouse.add(b);
+              }
+
+              void input(int mx, int my) {
+                  long w = Compat.window();
+                  if (w == 0L) return;
+                  if (listening != null) {
+                      for (int b = 0; b < 8; b++) {
+                          boolean down = GLFW.glfwGetMouseButton(w, b) == GLFW.GLFW_PRESS;
+                          boolean was = bindMouse.contains(b);
+                          if (down) bindMouse.add(b); else bindMouse.remove(b);
+                          if (down && !was) { listening.setMouse(b); listening = null; Bro.cfg.save(); return; }
+                      }
+                      for (int k = 32; k <= 348; k++) {
+                          boolean down = GLFW.glfwGetKey(w, k) == GLFW.GLFW_PRESS;
+                          boolean was = bindKeys.contains(k);
+                          if (down) bindKeys.add(k); else bindKeys.remove(k);
+                          if (down && !was) {
+                              listening.setKey(k == GLFW.GLFW_KEY_ESCAPE || k == GLFW.GLFW_KEY_DELETE ? -1 : k);
+                              listening = null; Bro.cfg.save(); return;
+                          }
+                      }
+                      return;
+                  }
+                  for (int b = 0; b < 3; b++) {
+                      boolean down = GLFW.glfwGetMouseButton(w, b) == GLFW.GLFW_PRESS;
+                      boolean was = mouseWas[b];
+                      mouseWas[b] = down;
+                      if (down && !was) press(mx, my, b);
+                      else if (!down && was) release();
+                  }
+                  if (mouseWas[0]) drag(mx, my);
+                  for (int k : TRACKED) {
+                      boolean down = GLFW.glfwGetKey(w, k) == GLFW.GLFW_PRESS;
+                      boolean was = keyWas.contains(k);
+                      if (down) keyWas.add(k); else keyWas.remove(k);
+                      if (!down || was) continue;
+                      if (k == GLFW.GLFW_KEY_RIGHT_SHIFT) { Bro.cfg.save(); Minecraft.getInstance().setScreen(null); return; }
+                      if (k == GLFW.GLFW_KEY_BACKSPACE) { if (!search.isEmpty()) search = search.substring(0, search.length() - 1); continue; }
+                      if (k == GLFW.GLFW_KEY_DELETE) { search = ""; continue; }
+                      if (k == GLFW.GLFW_KEY_ENTER) {
+                          for (Module m : Bro.modules.all()) if (match(m) && !m.locked) { m.toggle(); Bro.cfg.save(); break; }
+                          continue;
+                      }
+                      if (search.length() >= 20) continue;
+                      if (k == GLFW.GLFW_KEY_SPACE) search += ' ';
+                      else if (k >= GLFW.GLFW_KEY_A && k <= GLFW.GLFW_KEY_Z) search += (char) ('a' + (k - GLFW.GLFW_KEY_A));
+                      else if (k >= GLFW.GLFW_KEY_0 && k <= GLFW.GLFW_KEY_9) search += (char) ('0' + (k - GLFW.GLFW_KEY_0));
+                  }
+              }
+
               @Override public void renderBackground(GuiGraphics g, int mx, int my, float pt) {}
 
               @Override public void render(GuiGraphics g, int rawX, int rawY, float pt) {
+                  lastRender = System.currentTimeMillis();
                   Anim.frame();
                   Anim.enabled = Bro.ccfg.animations.get();
                   appear = Anim.to(appear, 1f, 20f);
                   float s = sc(); Draw.scale = s;
                   int mx = (int) (rawX / s), my = (int) (rawY / s);
+                  input(mx, my);
                   tip = null;
-                  g.pose().pushPose();
-                  g.pose().scale(s, s, 1f);
+                  g.pose().pushMatrix();
+                  g.pose().scale(s, s);
                   Draw.grad(g, 0, 0, vw(), vh(), Anim.alpha(0x05050A, 0.6f * appear), Anim.alpha(0x07070F, 0.7f * appear));
                   Draw.rect(g, 0, 0, vw(), TOP, Anim.alpha(0x0C0C14, 0.9f * appear));
                   Draw.rect(g, 0, TOP - 1, vw(), 1, Anim.alpha(acc(), 0.85f * appear));
@@ -1235,7 +1407,7 @@ jobs:
                       Draw.rect(g, x, y + 3, 1, 10, acc());
                       Draw.text(g, font, d, x + 8, y + 4, 0xFFC8C8D8);
                   }
-                  g.pose().popPose();
+                  g.pose().popMatrix();
               }
 
               void panel(GuiGraphics g, Panel p, int mx, int my) {
@@ -1258,8 +1430,8 @@ jobs:
                   if (bh < 2) return;
                   int top = y + HEAD;
                   Draw.scissor(g, x, top, W, bh);
-                  g.pose().pushPose();
-                  g.pose().translate(0, -p.scroll, 0);
+                  g.pose().pushMatrix();
+                  g.pose().translate(0f, -p.scroll);
                   for (Row r : rows) {
                       int ry = top + r.y;
                       if (ry + r.h < top + p.scroll - 4 || ry > top + p.scroll + bh + 4) continue;
@@ -1337,7 +1509,7 @@ jobs:
                           Draw.textC(g, font, "reset module", x + W / 2, ry + 3, hov ? 0xFFFF7A8F : MUTE);
                       }
                   }
-                  g.pose().popPose();
+                  g.pose().popMatrix();
                   Draw.unscissor(g);
                   int ch = contentH(p);
                   if (ch > bodyH(p)) {
@@ -1366,22 +1538,41 @@ jobs:
 
               void front(Panel p) { panels.remove(p); panels.add(p); }
 
-              boolean click(Panel p, Row r, double mx, double my, int btn) {
+              void press(int mx, int my, int btn) {
+                  for (int i = panels.size() - 1; i >= 0; i--) {
+                      Panel p = panels.get(i);
+                      if (mx >= p.x && mx <= p.x + W && my >= p.y && my <= p.y + HEAD) {
+                          front(p);
+                          if (btn == 1) p.open = !p.open;
+                          else { p.drag = true; p.dx = mx - p.tx; p.dy = my - p.ty; }
+                          return;
+                      }
+                      if (!p.open || mx < p.x || mx > p.x + W) continue;
+                      if (my < p.y + HEAD || my > p.y + HEAD + bodyH(p) * p.openAnim) continue;
+                      front(p);
+                      double rel = my + p.scroll - (p.y + HEAD);
+                      for (Row r : layout.getOrDefault(p, List.of()))
+                          if (rel >= r.y && rel < r.y + r.h) { click(p, r, mx, my, btn); return; }
+                      return;
+                  }
+              }
+
+              void click(Panel p, Row r, double mx, double my, int btn) {
                   int x = (int) p.x;
                   if (r.type == MODULE) {
                       if (btn == 2) r.m.favorite = !r.m.favorite;
                       else if (btn == 1 || r.m.locked) r.m.expanded = !r.m.expanded;
                       else { r.m.toggle(); r.m.broken = false; }
-                      Bro.cfg.save(); return true;
+                      Bro.cfg.save(); return;
                   }
-                  if (r.type == BIND) { listening = r.m; return true; }
-                  if (r.type == RESET) { r.m.reset(); Bro.cfg.save(); return true; }
+                  if (r.type == BIND) { listening = r.m; primeBind(); return; }
+                  if (r.type == RESET) { r.m.reset(); Bro.cfg.save(); return; }
                   if (r.type == PICKER) {
                       Color c = (Color) r.s;
                       int px = x + 10, py = (int) (p.y + HEAD + r.y - p.scroll) + 4, pw = W - 20;
                       if (my >= py && my < py + 34) { c.setHsv(c.h, (float) ((mx - px) / pw), 1f - (float) ((my - py) / 34)); picker = c; pickMode = 1; pickP = p; }
                       else if (my >= py + 38 && my < py + 44) { c.setHsv((float) ((mx - px) / pw), c.s, c.v); picker = c; pickMode = 2; pickP = p; }
-                      return true;
+                      return;
                   }
                   Setting s = r.s;
                   if (s instanceof Bool b) b.toggle();
@@ -1396,38 +1587,14 @@ jobs:
                   } else if (s instanceof Color c) c.open = !c.open;
                   else if (s instanceof Act a) a.run.run();
                   Bro.cfg.save();
-                  return true;
               }
 
-              @Override public boolean mouseClicked(double rx, double ry, int btn) {
-                  double mx = rx / sc(), my = ry / sc();
-                  if (listening != null && btn >= 2) { listening.setMouse(btn); listening = null; Bro.cfg.save(); return true; }
-                  for (int i = panels.size() - 1; i >= 0; i--) {
-                      Panel p = panels.get(i);
-                      if (mx >= p.x && mx <= p.x + W && my >= p.y && my <= p.y + HEAD) {
-                          front(p);
-                          if (btn == 1) p.open = !p.open;
-                          else { p.drag = true; p.dx = (float) (mx - p.tx); p.dy = (float) (my - p.ty); }
-                          return true;
-                      }
-                      if (!p.open || mx < p.x || mx > p.x + W) continue;
-                      if (my < p.y + HEAD || my > p.y + HEAD + bodyH(p) * p.openAnim) continue;
-                      front(p);
-                      double rel = my + p.scroll - (p.y + HEAD);
-                      for (Row r : layout.getOrDefault(p, List.of()))
-                          if (rel >= r.y && rel < r.y + r.h) return click(p, r, mx, my, btn);
-                      return true;
-                  }
-                  return super.mouseClicked(rx, ry, btn);
-              }
-
-              @Override public boolean mouseDragged(double rx, double ry, int btn, double dx, double dy) {
-                  double mx = rx / sc(), my = ry / sc();
+              void drag(int mx, int my) {
                   if (slider != null && sliderP != null) {
-                      double span = (W - 22) * (hasShiftDown() ? 6 : 1);
+                      double span = (W - 22) * (Compat.shiftDown() ? 6 : 1);
                       double center = sliderP.x + 11 + (W - 22) * slider.ratio();
                       slider.ratio(slider.ratio() + (mx - center) / span);
-                      return true;
+                      return;
                   }
                   if (picker != null && pickP != null) {
                       int px = (int) pickP.x + 10, pw = W - 20;
@@ -1438,22 +1605,20 @@ jobs:
                               int py = (int) (pickP.y + HEAD + r.y - pickP.scroll) + 4;
                               picker.setHsv(picker.h, t, 1f - Anim.clamp((float) ((my - py) / 34f)));
                           }
-                      return true;
+                      return;
                   }
                   for (Panel p : panels) if (p.drag) {
-                      float nx = (float) (mx - p.dx), ny = (float) (my - p.dy);
+                      float nx = mx - p.dx, ny = my - p.dy;
                       if (Bro.ccfg.snap.get()) { nx = Math.round(nx / 8f) * 8f; ny = Math.round(ny / 8f) * 8f; }
                       p.tx = Math.max(2, Math.min(vw() - W - 2, nx));
                       p.ty = Math.max(TOP + 2, Math.min(vh() - HEAD - 4, ny));
-                      return true;
+                      return;
                   }
-                  return super.mouseDragged(rx, ry, btn, dx, dy);
               }
 
-              @Override public boolean mouseReleased(double mx, double my, int btn) {
+              void release() {
                   for (Panel p : panels) p.drag = false;
                   if (slider != null || picker != null) { slider = null; sliderP = null; picker = null; pickP = null; Bro.cfg.save(); }
-                  return super.mouseReleased(mx, my, btn);
               }
 
               @Override public boolean mouseScrolled(double rx, double ry, double sx, double sy) {
@@ -1467,27 +1632,6 @@ jobs:
                   return super.mouseScrolled(rx, ry, sx, sy);
               }
 
-              @Override public boolean charTyped(char c, int mods) {
-                  if (listening == null && search.length() < 20 && (Character.isLetterOrDigit(c) || c == ' ')) { search += Character.toLowerCase(c); return true; }
-                  return super.charTyped(c, mods);
-              }
-
-              @Override public boolean keyPressed(int key, int sc, int mods) {
-                  if (listening != null) {
-                      listening.setKey(key == GLFW.GLFW_KEY_ESCAPE || key == GLFW.GLFW_KEY_DELETE ? -1 : key);
-                      listening = null; Bro.cfg.save(); return true;
-                  }
-                  if (key == GLFW.GLFW_KEY_BACKSPACE && !search.isEmpty()) { search = search.substring(0, search.length() - 1); return true; }
-                  if (key == GLFW.GLFW_KEY_ENTER && !search.isEmpty()) {
-                      for (Module m : Bro.modules.all()) if (match(m) && !m.locked) { m.toggle(); Bro.cfg.save(); break; }
-                      return true;
-                  }
-                  if (key == GLFW.GLFW_KEY_ESCAPE && !search.isEmpty()) { search = ""; return true; }
-                  if (key == GLFW.GLFW_KEY_RIGHT_SHIFT || key == GLFW.GLFW_KEY_ESCAPE) { close(); return true; }
-                  return super.keyPressed(key, sc, mods);
-              }
-
-              @Override public void close() { Bro.cfg.save(); super.close(); }
               @Override public boolean isPauseScreen() { return false; }
           }
           JAVA
@@ -1543,13 +1687,17 @@ jobs:
               open('src/main/java/bro/client/Entry.java', 'w').write('''package bro.client;
 
           import net.minecraft.client.Minecraft;
-          import net.minecraft.resources.ResourceLocation;
+          import net.minecraft.client.gui.GuiGraphics;
           import net.neoforged.bus.api.IEventBus;
           import net.neoforged.bus.api.SubscribeEvent;
           import net.neoforged.fml.common.Mod;
           import net.neoforged.neoforge.client.event.ClientTickEvent;
           import net.neoforged.neoforge.client.event.RegisterGuiLayersEvent;
           import net.neoforged.neoforge.common.NeoForge;
+          import org.slf4j.LoggerFactory;
+
+          import java.lang.reflect.Method;
+          import java.lang.reflect.Proxy;
 
           @Mod("broclient")
           public class Entry {
@@ -1558,10 +1706,55 @@ jobs:
                   NeoForge.EVENT_BUS.register(this);
                   bus.addListener(this::layers);
               }
+
               private void layers(RegisterGuiLayersEvent e) {
-                  e.registerAboveAll(ResourceLocation.fromNamespaceAndPath("broclient", "hud"),
-                      (g, delta) -> Bro.hud(g, 1.0f));
+                  try {
+                      Method target = null;
+                      for (Method m : e.getClass().getMethods()) {
+                          if (m.getParameterCount() != 2 || !m.getName().startsWith("register")) continue;
+                          if (!m.getParameterTypes()[1].isInterface()) continue;
+                          if (m.getParameterTypes()[0] == String.class) continue;
+                          if (m.getName().equals("registerAboveAll")) { target = m; break; }
+                          if (target == null) target = m;
+                      }
+                      if (target == null) {
+                          LoggerFactory.getLogger("BroClient").error("No GUI layer registration method found");
+                          return;
+                      }
+                      Class<?> idType = target.getParameterTypes()[0];
+                      Class<?> layerType = target.getParameterTypes()[1];
+                      Object id = makeId(idType);
+                      Object layer = Proxy.newProxyInstance(layerType.getClassLoader(), new Class<?>[]{layerType},
+                          (proxy, method, args) -> {
+                              String n = method.getName();
+                              if (n.equals("toString")) return "BroClientHud";
+                              if (n.equals("hashCode")) return System.identityHashCode(proxy);
+                              if (n.equals("equals")) return proxy == (args == null ? null : args[0]);
+                              if (args != null) for (Object o : args) {
+                                  if (o instanceof GuiGraphics gg) { Bro.hud(gg, 1.0f); return null; }
+                              }
+                              Class<?> rt = method.getReturnType();
+                              if (rt == boolean.class) return false;
+                              if (rt == int.class) return 0;
+                              if (rt == long.class) return 0L;
+                              if (rt == float.class) return 0f;
+                              if (rt == double.class) return 0d;
+                              return null;
+                          });
+                      target.invoke(e, id, layer);
+                      LoggerFactory.getLogger("BroClient").info("HUD layer registered via " + target.getName());
+                  } catch (Throwable t) {
+                      LoggerFactory.getLogger("BroClient").error("HUD layer registration failed", t);
+                  }
               }
+
+              private static Object makeId(Class<?> t) throws Exception {
+                  try { return t.getMethod("fromNamespaceAndPath", String.class, String.class).invoke(null, "broclient", "hud"); } catch (Throwable ignored) {}
+                  try { return t.getMethod("parse", String.class).invoke(null, "broclient:hud"); } catch (Throwable ignored) {}
+                  try { return t.getConstructor(String.class, String.class).newInstance("broclient", "hud"); } catch (Throwable ignored) {}
+                  return t.getConstructor(String.class).newInstance("broclient:hud");
+              }
+
               @SubscribeEvent public void tick(ClientTickEvent.Post e) { Bro.tick(Minecraft.getInstance()); }
           }
           ''')
@@ -1588,7 +1781,6 @@ jobs:
               open('src/main/java/bro/client/Entry.java', 'w').write('''package bro.client;
 
           import net.minecraft.client.Minecraft;
-          import net.minecraftforge.client.event.RenderGuiEvent;
           import net.minecraftforge.common.MinecraftForge;
           import net.minecraftforge.event.TickEvent;
           import net.minecraftforge.eventbus.api.SubscribeEvent;
@@ -1601,7 +1793,6 @@ jobs:
                   MinecraftForge.EVENT_BUS.register(this);
               }
               @SubscribeEvent public void tick(TickEvent.ClientTickEvent.Post e) { Bro.tick(Minecraft.getInstance()); }
-              @SubscribeEvent public void gui(RenderGuiEvent.Post e) { Bro.hud(e.getGuiGraphics(), 1.0f); }
           }
           ''')
           PY
