@@ -89,7 +89,6 @@ jobs:
                   "apply plugin: 'net.minecraftforge.gradle'\n"
                   "group = 'bro'\nversion = '1.0.0'\n"
                   "java.toolchain.languageVersion = JavaLanguageVersion.of(21)\n"
-                  "tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }\n"
                   "minecraft {\n mappings channel: 'official', version: '" + mc + "'\n copyIdeResources = true\n"
                   " runs { client { workingDirectory project.file('run')\n mods { broclient { source sourceSets.main } } } }\n}\n"
                   "dependencies { minecraft 'net.minecraftforge:forge:" + full + "' }\n")
@@ -132,7 +131,7 @@ jobs:
       - name: Generate sources
         run: |
           set -e
-          mkdir -p src/main/java/bro/client src/main/resources/META-INF
+          mkdir -p src/main/java/bro/client/mixin src/main/resources/META-INF
           : > src/main/resources/META-INF/accesstransformer.cfg
 
           cat > src/main/resources/META-INF/mods.toml <<'TOML'
@@ -146,6 +145,9 @@ jobs:
           displayName = "BroClient"
           authors = "bro"
           description = "utility client"
+
+          [[mixins]]
+          config = "broclient.mixins.json"
           TOML
 
           cat > src/main/resources/pack.mcmeta <<'JSON'
@@ -155,6 +157,17 @@ jobs:
               "pack_format": 64,
               "supported_formats": { "min_inclusive": 1, "max_inclusive": 999 }
             }
+          }
+          JSON
+
+          cat > src/main/resources/broclient.mixins.json <<'JSON'
+          {
+            "required": true,
+            "minVersion": "0.8",
+            "package": "bro.client.mixin",
+            "compatibilityLevel": "JAVA_21",
+            "client": ["GuiMixin", "MoveMixin", "PacketMixin"],
+            "injectors": { "defaultRequire": 0 }
           }
           JSON
 
@@ -186,7 +199,6 @@ jobs:
           import java.util.ArrayList;
           import java.util.Deque;
           import java.util.List;
-          import java.util.Optional;
 
           public final class Util {
               public static Minecraft mc;
@@ -253,7 +265,7 @@ jobs:
               public static final class Compat {
                   public static final List<String> LOG = new ArrayList<>();
                   private static boolean init, screenScan, camPosScan, camEntScan, winScan;
-                  private static Method mFov, mRange, mSelect, mCamPos, mCamEnt, mScreen, mWindow;
+                  private static Method mFov, mRange, mSelect, mGetSlot, mCamPos, mCamEnt, mScreen, mWindow;
                   private static Field fSelected, fInvuln, fHurt, fScreen, fWindow;
 
                   private static void ok(String s) { LOG.add("+ " + s); }
@@ -281,6 +293,8 @@ jobs:
                           try { fSelected = Inventory.class.getField("selected"); ok("Inventory.selected"); }
                           catch (Throwable t2) { no("inventory select"); }
                       }
+                      try { mGetSlot = Inventory.class.getMethod("getSelectedSlot"); ok("getSelectedSlot"); }
+                      catch (Throwable t) { no("getSelectedSlot -> field"); }
                       try { fInvuln = Entity.class.getField("invulnerableTime"); ok("invulnerableTime"); }
                       catch (Throwable t) { no("invulnerableTime"); }
                       try { fHurt = LivingEntity.class.getField("hurtTime"); ok("hurtTime"); }
@@ -416,6 +430,13 @@ jobs:
                       if (fSelected != null) try { fSelected.setInt(inv, slot); } catch (Throwable ignored) {}
                   }
 
+                  public static int selected(Inventory inv) {
+                      ensure();
+                      if (mGetSlot != null) try { return ((Number) mGetSlot.invoke(inv)).intValue(); } catch (Throwable ignored) {}
+                      if (fSelected != null) try { return fSelected.getInt(inv); } catch (Throwable ignored) {}
+                      return 0;
+                  }
+
                   public static int invuln(Entity e) {
                       ensure();
                       if (fInvuln != null) try { return fInvuln.getInt(e); } catch (Throwable ignored) {}
@@ -435,17 +456,6 @@ jobs:
                   public static Vec3 eyes(Player p) { return p.getEyePosition(); }
                   public static Vec3 aim(Entity e, boolean head) {
                       return new Vec3(e.getX(), head ? e.getEyeY() - 0.1 : e.getBoundingBox().getCenter().y, e.getZ());
-                  }
-                  public static float[] to(Vec3 from, Vec3 to) {
-                      double dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
-                      double flat = Math.sqrt(dx * dx + dz * dz);
-                      return new float[]{(float) Math.toDegrees(Math.atan2(dz, dx)) - 90f, (float) -Math.toDegrees(Math.atan2(dy, flat))};
-                  }
-                  public static float angle(Player p, Vec3 point) {
-                      float[] n = to(eyes(p), point);
-                      float a = Math.abs(Mth.wrapDegrees(n[0] - p.getYRot()));
-                      float b = Math.abs(n[1] - p.getXRot());
-                      return (float) Math.sqrt(a * a + b * b);
                   }
               }
 
@@ -496,13 +506,6 @@ jobs:
               }
 
               public static final class Aim {
-                  public static float gcd() {
-                      double s = Minecraft.getInstance().options.sensitivity().get(), f = s * 0.6 + 0.2;
-                      return (float) (f * f * f * 8.0 * 0.15);
-                  }
-                  public static float predTicks(boolean auto, double manual) {
-                      return auto ? Mth.clamp(Compat.ping() / 100f + 1f, 0f, 3f) : (float) manual;
-                  }
                   public static Vec3 predicted(LivingEntity e, float ticks) {
                       Vec3 p = e.getPosition(1f);
                       if (ticks <= 0) return p;
@@ -510,54 +513,6 @@ jobs:
                       return v.lengthSqr() < 1e-4 ? p : p.add(v.scale(ticks));
                   }
                   public static AABB boxAt(LivingEntity e, Vec3 pos) { return e.getBoundingBox().move(pos.subtract(e.position())); }
-                  public static boolean inReach(Player p, AABB bb, double r) { return bb.distanceToSqr(p.getEyePosition()) <= r * r; }
-                  private static boolean clear(Vec3 eye, Vec3 point) {
-                      Minecraft m = Minecraft.getInstance();
-                      HitResult r = m.level.clip(new ClipContext(eye, point, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, m.player));
-                      return r.getType() == HitResult.Type.MISS || r.getLocation().distanceToSqr(eye) >= point.distanceToSqr(eye) - 1e-4;
-                  }
-                  public static Vec3 bestPoint(Player p, AABB bb, double range, int mode, boolean walls) {
-                      Vec3 eye = p.getEyePosition(), c = bb.getCenter();
-                      if (mode == 2) return c;
-                      if (mode == 1) return new Vec3(c.x, bb.maxY - bb.getYsize() * 0.15, c.z);
-                      Vec3 best = null; float bestAng = Float.MAX_VALUE;
-                      double ix = bb.getXsize() * 0.12, iy = bb.getYsize() * 0.10, iz = bb.getZsize() * 0.12;
-                      double[] fx = {0.18, 0.5, 0.82}, fy = {0.20, 0.55, 0.85}, fz = {0.18, 0.5, 0.82};
-                      for (double a : fx) for (double b : fy) for (double d : fz) {
-                          Vec3 pt = new Vec3(bb.minX + ix + (bb.getXsize() - ix * 2) * a,
-                                  bb.minY + iy + (bb.getYsize() - iy * 2) * b,
-                                  bb.minZ + iz + (bb.getZsize() - iz * 2) * d);
-                          if (pt.distanceTo(eye) > range) continue;
-                          float ang = Rot.angle(p, pt);
-                          if (ang >= bestAng) continue;
-                          if (!walls && !clear(eye, pt)) continue;
-                          bestAng = ang; best = pt;
-                          if (ang < 1.5f) return best;
-                      }
-                      return best != null ? best : new Vec3(c.x, bb.maxY - bb.getYsize() * 0.2, c.z);
-                  }
-                  public static boolean wouldHit(Player p, AABB bb, double range) {
-                      Minecraft m = Minecraft.getInstance();
-                      Vec3 eye = p.getEyePosition(), end = eye.add(p.getViewVector(1f).scale(range));
-                      Optional<Vec3> hit = bb.clip(eye, end);
-                      if (hit.isEmpty()) return false;
-                      HitResult block = m.level.clip(new ClipContext(eye, end, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, p));
-                      return block.getType() == HitResult.Type.MISS
-                              || block.getLocation().distanceToSqr(eye) >= hit.get().distanceToSqr(eye);
-                  }
-                  public static void apply(Player p, Vec3 point, float h, float v, float maxDeg, boolean snap) {
-                      float[] n = Rot.to(Rot.eyes(p), point);
-                      float dy = Mth.wrapDegrees(n[0] - p.getYRot()), dp = n[1] - p.getXRot();
-                      float ny = Mth.clamp(dy * h, -maxDeg, maxDeg), np = Mth.clamp(dp * v, -maxDeg, maxDeg);
-                      if (snap) {
-                          float g = Math.max(1e-4f, gcd());
-                          ny = Math.round(ny / g) * g; np = Math.round(np / g) * g;
-                          if (Math.abs(ny) < g && Math.abs(dy) > g * 0.6f) ny = Math.signum(dy) * g;
-                          if (Math.abs(np) < g && Math.abs(dp) > g * 0.6f) np = Math.signum(dp) * g;
-                      }
-                      p.setYRot(p.getYRot() + ny);
-                      p.setXRot(Mth.clamp(p.getXRot() + np, -90f, 90f));
-                  }
               }
 
               public static final class Notify {
@@ -708,6 +663,7 @@ jobs:
                   public List<Module> all() { return list; }
                   public List<Module> by(Cat c) { return list.stream().filter(m -> m.cat == c).toList(); }
                   public Module find(String n) { return list.stream().filter(m -> m.name.equalsIgnoreCase(n)).findFirst().orElse(null); }
+                  public boolean on(String n) { Module m = find(n); return m != null && m.isEnabled(); }
                   public void tick() {
                       for (Module m : list) {
                           if (!m.isEnabled()) continue;
@@ -724,18 +680,287 @@ jobs:
           }
           JAVA
 
+          cat > src/main/java/bro/client/AimPoint.java <<'JAVA'
+          package bro.client;
+
+          import bro.client.Util.Compat;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.util.Mth;
+          import net.minecraft.world.entity.LivingEntity;
+          import net.minecraft.world.entity.player.Player;
+          import net.minecraft.world.level.ClipContext;
+          import net.minecraft.world.phys.AABB;
+          import net.minecraft.world.phys.HitResult;
+          import net.minecraft.world.phys.Vec3;
+
+          public final class AimPoint {
+              public boolean lazy = true;
+              public double lazyThreshold = 0.15;
+              public int delay = 2;
+              public double gaussYaw = 0.05, gaussPitch = 0.03, gaussSpeed = 0.15, gaussTol = 0.05, gaussChance = 100;
+              public boolean dynamic = true;
+              public double dynYaw = 2.0, dynPitch = 1.5;
+              public int hurtWindow = 10;
+              public boolean noHead = false, noFeet = false;
+
+              private Vec3 point, gTarget;
+              private int wait;
+              private float gy, gp;
+
+              public void reset() { point = null; gTarget = null; wait = 0; gy = gp = 0; }
+
+              private boolean clear(Vec3 eye, Vec3 pt) {
+                  Minecraft mc = Minecraft.getInstance();
+                  HitResult r = mc.level.clip(new ClipContext(eye, pt, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, mc.player));
+                  return r.getType() == HitResult.Type.MISS || r.getLocation().distanceToSqr(eye) >= pt.distanceToSqr(eye) - 1e-4;
+              }
+
+              private boolean valid(Player p, AABB bb, Vec3 pt, double reach, boolean walls) {
+                  return pt != null && bb.contains(pt) && pt.distanceTo(p.getEyePosition()) <= reach
+                          && (walls || clear(p.getEyePosition(), pt));
+              }
+
+              private Vec3 best(Player p, AABB bb, double reach, boolean walls) {
+                  Vec3 eye = p.getEyePosition(), c = bb.getCenter();
+                  double lo = noFeet ? 0.30 : 0.15;
+                  double hi = noHead ? 0.65 : 0.88;
+                  double ix = bb.getXsize() * 0.14, iz = bb.getZsize() * 0.14;
+                  double[] xs = {bb.minX + ix, c.x, bb.maxX - ix};
+                  double[] zs = {bb.minZ + iz, c.z, bb.maxZ - iz};
+                  double[] hs = {lo, (lo + hi) / 2, hi};
+                  Vec3 best = null; float ba = Float.MAX_VALUE;
+                  for (double hy : hs) {
+                      double y = bb.minY + bb.getYsize() * hy;
+                      for (double x : xs) for (double z : zs) {
+                          Vec3 pt = new Vec3(x, y, z);
+                          if (pt.distanceTo(eye) > reach) continue;
+                          if (!walls && !clear(eye, pt)) continue;
+                          float a = Rotations.angleTo(p, pt);
+                          if (a < ba) { ba = a; best = pt; }
+                          if (ba < 0.8f) return best;
+                      }
+                  }
+                  if (best != null) return best;
+                  Vec3 q = new Vec3(Mth.clamp(eye.x, bb.minX, bb.maxX), Mth.clamp(eye.y, bb.minY, bb.maxY), Mth.clamp(eye.z, bb.minZ, bb.maxZ));
+                  return q.lerp(c, 0.12);
+              }
+
+              public Vec3 compute(Player p, LivingEntity e, AABB bb, double reach, boolean walls) {
+                  Vec3 candidate = best(p, bb, reach, walls);
+                  Vec3 chosen = candidate;
+
+                  if (valid(p, bb, point, reach, walls)) {
+                      if (lazy && point.distanceTo(candidate) < lazyThreshold) {
+                          chosen = point; wait = 0;
+                      } else if (wait < delay) {
+                          wait++; chosen = point;
+                      } else {
+                          wait = 0;
+                      }
+                  } else wait = 0;
+                  point = chosen;
+
+                  if (gaussYaw > 0 || gaussPitch > 0) {
+                      double fy = gaussYaw, fp = gaussPitch, sp = gaussSpeed;
+                      int inv = Compat.invuln(e);
+                      if (dynamic && inv > 0 && inv >= 20 - hurtWindow) {
+                          fy *= dynYaw; fp *= dynPitch; sp = Math.min(1, sp * 3);
+                      }
+                      if (gTarget == null || Math.random() < gaussChance / 100.0 * 0.08) {
+                          gTarget = new Vec3((Math.random() - 0.5) * fy, (Math.random() - 0.5) * fp, 0);
+                      }
+                      gy += (float) ((gTarget.x - gy) * sp);
+                      gp += (float) ((gTarget.y - gp) * sp);
+                      if (Math.abs(gTarget.x - gy) < gaussTol && Math.abs(gTarget.y - gp) < gaussTol) gTarget = null;
+                      Vec3 shifted = point.add(gy * bb.getXsize(), gp * bb.getYsize(), 0);
+                      if (valid(p, bb, shifted, reach, walls)) return shifted;
+                  }
+                  return point;
+              }
+          }
+          JAVA
+
+          cat > src/main/java/bro/client/Rotations.java <<'JAVA'
+          package bro.client;
+
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.util.Mth;
+          import net.minecraft.world.entity.player.Player;
+          import net.minecraft.world.phys.Vec3;
+
+          public final class Rotations {
+              public enum Mode { LINEAR, SIGMOID, ACCEL }
+              public enum Look { CAMERA, SILENT }
+
+              public static boolean moveHook;
+              public static Look look = Look.CAMERA;
+              public static int ticksUntilReset = 5, holdTicks = 2;
+              public static float resetThreshold = 2f, stopRate = 0f, failRate = 0f, failStrength = 6f;
+
+              private static final class Req {
+                  int prio; Vec3 point;
+                  float h, v, accel, steep, mid, err;
+                  Mode mode; boolean snap;
+              }
+
+              private static Req pending;
+              private static float srvY, srvP, vy, vp, ey, ep, failY, failP;
+              private static int idle = 999, hold, stopTicks, failTicks;
+              private static boolean init, active;
+
+              public static void reset() {
+                  pending = null; vy = vp = ey = ep = 0;
+                  stopTicks = failTicks = 0; idle = 999; hold = 0; active = false; init = false;
+              }
+
+              public static Mode mode(String s) {
+                  if (s.equalsIgnoreCase("Linear")) return Mode.LINEAR;
+                  if (s.equalsIgnoreCase("Acceleration")) return Mode.ACCEL;
+                  return Mode.SIGMOID;
+              }
+
+              public static void request(int prio, Vec3 point, float h, float v, float accel,
+                                         Mode m, float steep, float mid, float err, boolean snap) {
+                  if (point == null) return;
+                  if (pending != null && pending.prio >= prio) return;
+                  Req r = new Req();
+                  r.prio = prio; r.point = point; r.h = h; r.v = v; r.accel = accel;
+                  r.mode = m; r.steep = steep; r.mid = mid; r.err = err; r.snap = snap;
+                  pending = r;
+              }
+
+              private static boolean cameraOk() {
+                  Minecraft mc = Minecraft.getInstance();
+                  return mc != null && mc.getCameraEntity() == mc.player;
+              }
+
+              private static boolean useSilent() { return look == Look.SILENT && moveHook; }
+              public static boolean silent() { return active && useSilent() && cameraOk(); }
+              public static boolean active() { return active; }
+              public static float serverYaw() { return srvY; }
+              public static float serverPitch() { return srvP; }
+
+              public static float aimYaw(Player p) { return active && useSilent() ? srvY : p.getYRot(); }
+              public static float aimPitch(Player p) { return active && useSilent() ? srvP : p.getXRot(); }
+
+              public static float gcd() {
+                  double s = Minecraft.getInstance().options.sensitivity().get();
+                  double f = s * 0.6 + 0.2;
+                  return (float) (f * f * f * 8.0 * 0.15);
+              }
+
+              public static float[] need(Vec3 eye, Vec3 t) {
+                  double dx = t.x - eye.x, dy = t.y - eye.y, dz = t.z - eye.z;
+                  double flat = Math.sqrt(dx * dx + dz * dz);
+                  return new float[]{(float) Math.toDegrees(Math.atan2(dz, dx)) - 90f,
+                          (float) -Math.toDegrees(Math.atan2(dy, flat))};
+              }
+
+              public static float angleTo(Player p, Vec3 t) {
+                  float[] n = need(p.getEyePosition(), t);
+                  float a = Math.abs(Mth.wrapDegrees(n[0] - aimYaw(p)));
+                  float b = Math.abs(n[1] - aimPitch(p));
+                  return (float) Math.sqrt(a * a + b * b);
+              }
+
+              public static void update(Player p) {
+                  if (p == null || !cameraOk()) { reset(); return; }
+                  boolean silent = useSilent();
+                  Req r = pending; pending = null;
+
+                  if (r == null) {
+                      if (active && hold < holdTicks) { hold++; return; }
+                      active = false; idle++; vy = vp = 0;
+                      if (silent && init && idle >= ticksUntilReset) {
+                          float dy = Mth.wrapDegrees(p.getYRot() - srvY);
+                          float dp = p.getXRot() - srvP;
+                          if (Math.abs(dy) <= resetThreshold && Math.abs(dp) <= resetThreshold) {
+                              srvY = p.getYRot(); srvP = p.getXRot();
+                          } else {
+                              srvY += Mth.clamp(dy, -60f, 60f);
+                              srvP = Mth.clamp(srvP + Mth.clamp(dp, -60f, 60f), -90f, 90f);
+                          }
+                      } else { srvY = p.getYRot(); srvP = p.getXRot(); }
+                      return;
+                  }
+
+                  if (!init) { srvY = p.getYRot(); srvP = p.getXRot(); init = true; }
+                  idle = 0; hold = 0; active = true;
+
+                  if (stopTicks > 0) stopTicks--;
+                  else if (stopRate > 0 && Math.random() * 100 < stopRate) stopTicks = 1 + (int) (Math.random() * 2);
+
+                  float[] n = need(p.getEyePosition(), r.point);
+                  float dy = Mth.wrapDegrees(n[0] - srvY);
+                  float dp = Mth.clamp(n[1], -90f, 90f) - srvP;
+
+                  if (failTicks > 0) { failTicks--; dy += failY; dp += failP; }
+                  else if (failRate > 0 && Math.random() * 100 < failRate) {
+                      failTicks = 2 + (int) (Math.random() * 3);
+                      failY = (float) ((Math.random() - 0.5) * failStrength * 2);
+                      failP = (float) ((Math.random() - 0.5) * failStrength * 0.4);
+                  }
+
+                  float ny = stopTicks > 0 ? 0 : step(dy, r.h, r.accel, r.mode, r.steep, r.mid, true);
+                  float np = stopTicks > 0 ? 0 : step(dp, r.v, r.accel, r.mode, r.steep, r.mid, false);
+
+                  if (r.err > 0) {
+                      ey = ey * 0.6f + (float) (Math.random() - 0.5) * r.err;
+                      ep = ep * 0.6f + (float) (Math.random() - 0.5) * r.err;
+                      ny += ey; np += ep;
+                  }
+                  if (r.snap) {
+                      float g = Math.max(1e-4f, gcd());
+                      ny = Math.round(ny / g) * g;
+                      np = Math.round(np / g) * g;
+                      if (Math.abs(ny) < g && Math.abs(dy) > g) ny = Math.signum(dy) * g;
+                      if (Math.abs(np) < g && Math.abs(dp) > g) np = Math.signum(dp) * g;
+                  }
+                  if (Math.abs(ny) > Math.abs(dy)) ny = dy;
+                  if (Math.abs(np) > Math.abs(dp)) np = dp;
+
+                  srvY += ny;
+                  srvP = Mth.clamp(srvP + np, -90f, 90f);
+                  if (!silent) { p.setYRot(srvY); p.setXRot(srvP); }
+              }
+
+              private static float step(float delta, float max, float accel, Mode mode, float steep, float mid, boolean yaw) {
+                  if (mode == Mode.ACCEL) {
+                      float desired = Mth.clamp(delta, -max, max);
+                      float v = yaw ? vy : vp;
+                      v += Mth.clamp(desired - v, -accel, accel);
+                      v = Mth.clamp(v, -max, max);
+                      if (yaw) vy = v; else vp = v;
+                      return v;
+                  }
+                  float abs = Math.abs(delta), mag;
+                  if (mode == Mode.SIGMOID) {
+                      float f = (float) (1.0 / (1.0 + Math.exp(-steep * (abs / 180f - mid))));
+                      mag = Math.min(abs * f, max);
+                  } else mag = Math.min(abs, max);
+                  return mag * Math.signum(delta);
+              }
+          }
+          JAVA
+
           cat > src/main/java/bro/client/Mods.java <<'JAVA'
           package bro.client;
 
           import bro.client.Module.Cat;
           import bro.client.Setting.*;
           import bro.client.Util.*;
+          import net.minecraft.client.Minecraft;
           import net.minecraft.client.gui.GuiGraphics;
           import net.minecraft.core.component.DataComponents;
+          import net.minecraft.tags.ItemTags;
+          import net.minecraft.util.Mth;
           import net.minecraft.world.InteractionHand;
           import net.minecraft.world.effect.MobEffectInstance;
           import net.minecraft.world.effect.MobEffects;
+          import net.minecraft.world.entity.AgeableMob;
+          import net.minecraft.world.entity.Entity;
           import net.minecraft.world.entity.LivingEntity;
+          import net.minecraft.world.entity.OwnableEntity;
           import net.minecraft.world.entity.monster.Monster;
           import net.minecraft.world.entity.player.Inventory;
           import net.minecraft.world.entity.player.Player;
@@ -743,7 +968,6 @@ jobs:
           import net.minecraft.world.item.ItemStack;
           import net.minecraft.world.item.Items;
           import net.minecraft.world.phys.AABB;
-          import net.minecraft.world.phys.EntityHitResult;
           import net.minecraft.world.phys.Vec3;
           import org.lwjgl.glfw.GLFW;
           import org.slf4j.LoggerFactory;
@@ -754,145 +978,401 @@ jobs:
 
           public final class Mods {
               public static KillAura killAura;
+              static Minecraft mc() { return Minecraft.getInstance(); }
 
               public static Module[] create() {
                   killAura = new KillAura();
                   return new Module[]{killAura, new AimAssist(), new TriggerBot(),
                           new Esp(), new Hud(), new Fullbright(), new Zoom(),
                           new Sprint(), new Fly(), new Speed(),
-                          new AutoRespawn(), new AutoEat(), new AutoTotem()};
+                          new AutoRespawn(), new AutoEat(), new AutoTotem(), new RotCfg()};
+              }
+
+              public static double boxDist(Entity e) {
+                  return Math.sqrt(e.getBoundingBox().distanceToSqr(mc().player.getEyePosition()));
+              }
+
+              static Vec3 predict(LivingEntity e, boolean auto, double manual) {
+                  float t = auto ? Mth.clamp(Compat.ping() / 50f, 0f, 3f) : (float) manual;
+                  return Aim.predicted(e, t);
+              }
+
+              static int weaponScore(ItemStack s) {
+                  if (s.isEmpty()) return 0;
+                  if (s.is(ItemTags.SWORDS)) return 5;
+                  if (s.is(ItemTags.AXES)) return 4;
+                  if (s.is(ItemTags.SPEARS)) return 4;
+                  if (s.is(Items.MACE)) return 3;
+                  if (s.is(Items.TRIDENT)) return 3;
+                  if (s.is(ItemTags.PICKAXES)) return 2;
+                  return 1;
               }
 
               public static class KillAura extends Module {
-                  final Num cps = num("CPS", 9, 1, 20, 1);
-                  final Num reach = num("Reach", 3.0, 2, 5, 0.05);
-                  final Bool autoReach = bool("Vanilla reach", true);
-                  final Num rotSpeed = num("Rot speed", 0.5, 0.05, 1, 0.05);
-                  final Num maxDeg = num("Max deg/tick", 45, 5, 180, 1);
+                  final Num range = num("Range", 3.0, 1, 6, 0.05);
+                  final Num wallsRange = num("Walls range", 3.0, 0, 6, 0.05);
+                  final Num scanRange = num("Scan range +", 2.5, 0, 7, 0.1);
+                  final Bool clampReach = bool("Clamp to vanilla", true);
+                  final Num fov = num("FOV limit", 180, 10, 180, 1);
+                  final Num maxTargets = num("Max targets", 1, 1, 5, 1);
+                  final Mode priority = mode("Priority", "Angle", "Angle", "Distance", "Health", "Armor", "Threat");
+                  final Bool lock = bool("Lock target", true);
+                  final Num sticky = num("Sticky bonus", 8, 0, 40, 1);
+                  final Mode rotTiming = mode("Rotation timing", "Normal", "Normal", "Snap", "OnTick");
+                  final Bool lazyRotate = bool("Lazy rotation", true);
+                  final Num lazyAngle = num("Lazy angle", 1.5, 0, 15, 0.1);
+                  final Mode smooth = mode("Smoothing", "Sigmoid", "Sigmoid", "Linear", "Acceleration");
+                  final Num hSpeed = num("H deg/tick", 100, 5, 180, 1);
+                  final Num vSpeed = num("V deg/tick", 70, 5, 180, 1);
+                  final Num accel = num("Accel", 28, 1, 180, 1);
+                  final Num steep = num("Sigmoid steep", 10, 1, 20, 0.5);
+                  final Num mid = num("Sigmoid mid", 0.14, 0.01, 1, 0.01);
+                  final Num err = num("Error deg", 0.07, 0, 1, 0.01);
                   final Bool gcd = bool("GCD snap", true);
-                  final Bool rotate = bool("Rotate", true);
-                  final Bool validate = bool("Validate hit", true);
-                  final Bool cooldown = bool("Vanilla cooldown", true);
-                  final Bool iframes = bool("Skip i-frames", true);
-                  final Bool crits = bool("Crits only", false);
-                  final Bool walls = bool("Through walls", false);
-                  final Bool swing = bool("Swing", true);
-                  final Bool players = bool("Players", true);
-                  final Bool monsters = bool("Monsters", false);
-                  final Bool animals = bool("Animals", false);
-                  final Bool allies = bool("Skip allies", true);
-                  final Num switchDelay = num("Switch delay", 3, 0, 20, 1);
+                  final Bool lazyPoint = bool("Lazy aim point", true);
+                  final Num pointThr = num("Point threshold", 0.15, 0.01, 0.4, 0.01);
+                  final Num pointDelay = num("Point delay", 2, 0, 5, 1);
+                  final Num gaussYaw = num("Gaussian yaw", 0.05, 0, 1, 0.01);
+                  final Num gaussPitch = num("Gaussian pitch", 0.03, 0, 1, 0.01);
+                  final Bool gaussDyn = bool("Gaussian dynamic", true);
+                  final Bool noHead = bool("Never head", false);
+                  final Bool noFeet = bool("Never feet", false);
+                  final Mode critMode = mode("Criticals", "Smart", "Smart", "Ignore", "Always");
+                  final Bool autoJump = bool("Auto jump crit", false);
+                  final Num cdOffset = num("Cooldown offset", 0.5, 0, 1, 0.05);
+                  final Bool ignoreCdShield = bool("Ignore CD: shield", true);
+                  final Bool ignoreCdExit = bool("Ignore CD: exiting", true);
+                  final Bool customDelay = bool("Custom delay", false);
+                  final Num hitDelay = num("Hit delay ticks", 11, 0, 40, 1);
+                  final Num switchDelay = num("Switch delay", 2, 0, 20, 1);
                   final Bool autoPred = bool("Auto prediction", true);
-                  final Num pred = num("Prediction", 1, 0, 4, 0.25);
-                  final Mode aim = mode("Aim point", "Closest", "Closest", "Head", "Body");
-                  final Mode priority = mode("Priority", "Smart", "Smart", "Distance", "Health", "Angle");
+                  final Num pred = num("Prediction ticks", 0, 0, 4, 0.25);
+                  final Bool autoWeapon = bool("Auto weapon", true);
+                  final Bool swapBack = bool("Swap back", true);
+                  final Bool shieldBreak = bool("Shield break", true);
+                  final Bool failSwing = bool("Fail swing", false);
+                  final Num failRange = num("Fail swing range", 2.5, 0, 10, 0.1);
+
+                  final Bool blockOn = bool("Block: enabled", false);
+                  final Mode blockMode = mode("Block: mode", "Basic", "Basic", "Interact", "Fake");
+                  final Mode unblockMode = mode("Block: unblock", "Release", "Release", "None");
+                  final Num reblock = num("Block: reblock ticks", 1, 0, 6, 1);
+                  final Num pauseUnblock = num("Block: pause ticks", 1, 0, 6, 1);
+                  final Num blockChance = num("Block: chance %", 100, 0, 100, 1);
+                  final Bool prioritize = bool("Block: prioritize", true);
+                  final Bool onScan = bool("Block: on scan range", true);
+                  final Bool onlyDanger = bool("Block: only in danger", false);
+                  final Num dangerAngle = num("Block: danger angle", 35, 5, 90, 1);
+                  final Num forceRange = num("Block: force range", 1.0, 0, 6, 0.1);
+
+                  final Bool players = bool("Players", true);
+                  final Bool monsters = bool("Monsters", true);
+                  final Bool animals = bool("Animals", false);
+                  final Bool babies = bool("Babies", false);
+                  final Bool named = bool("Named mobs", true);
+                  final Bool ownTamed = bool("Own tamed", false);
+                  final Bool invisible = bool("Invisible", true);
+                  final Bool antiBot = bool("Anti-bot", true);
+                  final Bool skipShield = bool("Skip blocking", true);
+                  final Bool onlyClick = bool("Only while LMB", false);
+                  final Bool pauseUse = bool("Pause while using", true);
+                  final Bool swing = bool("Swing", true);
+
                   public LivingEntity target;
-                  int atkCd, swCd;
+                  final AimPoint aim = new AimPoint();
+                  int swCd, hitTimer, prevSlot = -1, failCd, reblockWait, unblockWait;
+                  boolean weBlock;
 
-                  public KillAura() { super("KillAura", "Точная атака с проверкой попадания", Cat.COMBAT, -1); }
+                  public KillAura() { super("KillAura", "Scan-range, snap, auto-block", Cat.COMBAT, -1); }
 
-                  double range() { return autoReach.get() ? Math.min(reach.get(), Compat.reach(mc.player)) : reach.get(); }
+                  double reach() { return clampReach.get() ? Math.min(range.get(), Compat.reach(mc.player)) : range.get(); }
+                  boolean holdingAxe() { return mc.player.getMainHandItem().is(ItemTags.AXES); }
+
+                  InteractionHand shieldHand() {
+                      if (mc.player.getOffhandItem().is(Items.SHIELD)) return InteractionHand.OFF_HAND;
+                      if (mc.player.getMainHandItem().is(Items.SHIELD)) return InteractionHand.MAIN_HAND;
+                      return null;
+                  }
+
+                  boolean danger(LivingEntity e) {
+                      if (!onlyDanger.get()) return true;
+                      if (boxDist(e) <= forceRange.get()) return true;
+                      float[] n = Rotations.need(e.getEyePosition(), mc.player.getBoundingBox().getCenter());
+                      float dy = Math.abs(Mth.wrapDegrees(n[0] - e.getYRot()));
+                      float dp = Math.abs(n[1] - e.getXRot());
+                      return dy <= dangerAngle.get() && dp <= dangerAngle.get() * 1.5f;
+                  }
+
+                  void startBlock() {
+                      InteractionHand h = shieldHand();
+                      if (h == null) return;
+                      if (Bro.modules.on("AutoEat") && mc.player.getFoodData().getFoodLevel() < 15) return;
+                      if (Math.random() * 100 >= blockChance.get()) return;
+                      if (blockMode.is("Fake")) mc.player.startUsingItem(h);
+                      else if (blockMode.is("Interact") && target != null) mc.gameMode.interact(mc.player, target, h);
+                      else mc.gameMode.useItem(mc.player, h);
+                      weBlock = true;
+                  }
+
+                  void stopBlock() {
+                      if (!weBlock) return;
+                      weBlock = false;
+                      if (unblockMode.is("None")) return;
+                      if (blockMode.is("Fake")) mc.player.stopUsingItem();
+                      else mc.gameMode.releaseUsingItem(mc.player);
+                  }
+
+                  boolean ok(Entity e, double r, double attackR) {
+                      if (e == mc.player || e == mc.getCameraEntity()) return false;
+                      if (!e.isAlive() || e.isSpectator()) return false;
+                      if (e instanceof LivingEntity le && le.isDeadOrDying()) return false;
+                      if (!invisible.get() && e.isInvisible()) return false;
+                      double d = boxDist(e);
+                      if (d > r) return false;
+                      if (d <= attackR && !Targets.visible(e) && d > wallsRange.get()) return false;
+                      if (!named.get() && e.hasCustomName()) return false;
+                      if (!babies.get() && e instanceof AgeableMob a && a.isBaby()) return false;
+                      if (!ownTamed.get() && e instanceof OwnableEntity o && o.getOwner() == mc.player) return false;
+                      if (e instanceof Player pl) {
+                          if (pl.isCreative() || pl.isSpectator()) return false;
+                          if (mc.player.isAlliedTo(pl)) return false;
+                          if (antiBot.get() && mc.getConnection() != null && mc.getConnection().getPlayerInfo(pl.getUUID()) == null) return false;
+                          if (skipShield.get() && pl.isBlocking() && !holdingAxe()) return false;
+                      }
+                      return Rotations.angleTo(mc.player, e.getBoundingBox().getCenter()) <= fov.get();
+                  }
+
+                  double score(LivingEntity e) {
+                      double s;
+                      if (priority.is("Distance")) s = boxDist(e) * 10;
+                      else if (priority.is("Health")) s = e.getHealth();
+                      else if (priority.is("Armor")) s = e.getArmorValue() * 3 + boxDist(e);
+                      else if (priority.is("Threat")) s = (e instanceof Player ? 0 : 40) + boxDist(e) * 4;
+                      else s = Rotations.angleTo(mc.player, e.getBoundingBox().getCenter());
+                      if (e == target) s -= sticky.get();
+                      return s;
+                  }
+
+                  void weapon(boolean blocking) {
+                      if (!autoWeapon.get()) return;
+                      Inventory inv = mc.player.getInventory();
+                      int best = -1, bs = weaponScore(inv.getItem(Compat.selected(inv)));
+                      for (int i = 0; i < 9; i++) {
+                          ItemStack st = inv.getItem(i);
+                          int sc = weaponScore(st);
+                          if (blocking && st.is(ItemTags.AXES)) sc += 10;
+                          if (sc > bs) { bs = sc; best = i; }
+                      }
+                      if (best >= 0) {
+                          if (prevSlot < 0) prevSlot = Compat.selected(inv);
+                          Compat.select(inv, best);
+                          swCd = Math.max(swCd, switchDelay.i());
+                      }
+                  }
+
+                  void syncAim() {
+                      aim.lazy = lazyPoint.get();
+                      aim.lazyThreshold = pointThr.get();
+                      aim.delay = pointDelay.i();
+                      aim.gaussYaw = gaussYaw.get();
+                      aim.gaussPitch = gaussPitch.get();
+                      aim.dynamic = gaussDyn.get();
+                      aim.noHead = noHead.get();
+                      aim.noFeet = noFeet.get();
+                  }
 
                   @Override public void onTick() {
-                      if (mc.gameMode == null) return;
-                      if (atkCd > 0) atkCd--;
+                      if (mc.gameMode == null || !mc.player.isAlive() || mc.player.isSpectator()) { clear(); return; }
+                      if (pauseUse.get() && mc.player.isUsingItem() && !mc.player.isBlocking()) { clear(); return; }
+                      if (onlyClick.get() && !mc.options.keyAttack.isDown()) { clear(); return; }
+                      if (mc.gameMode.isDestroying()) { clear(); return; }
                       if (swCd > 0) swCd--;
-                      double r = range();
-                      List<LivingEntity> l = Targets.get(r + 1.5, players.get(), monsters.get(), animals.get(), false);
-                      if (allies.get()) l.removeIf(e -> mc.player.isAlliedTo(e));
-                      if (!walls.get()) l.removeIf(e -> !Targets.visible(e));
-                      if (l.isEmpty()) { target = null; return; }
-                      double wa = priority.is("Angle") ? 3 : priority.is("Smart") ? 1.2 : 0;
-                      double wd = priority.is("Distance") ? 5 : priority.is("Smart") ? 1 : 0;
-                      double wh = priority.is("Health") ? 20 : priority.is("Smart") ? 4 : 0;
-                      LivingEntity best = null; double bs = Double.MAX_VALUE;
-                      for (LivingEntity e : l) {
-                          double s = Rot.angle(mc.player, Rot.aim(e, false)) * wa + mc.player.distanceTo(e) * wd
-                                  + (e.getHealth() / Math.max(1f, e.getMaxHealth())) * wh;
-                          if (e.isInvisible()) s += 120;
-                          if (e == target) s -= 25;
-                          if (s < bs) { bs = s; best = e; }
+                      if (hitTimer > 0) hitTimer--;
+                      if (failCd > 0) failCd--;
+                      if (reblockWait > 0) reblockWait--;
+                      if (unblockWait > 0) unblockWait--;
+                      syncAim();
+
+                      double r = reach(), scan = r + scanRange.get();
+                      List<LivingEntity> l = Targets.get(scan + 2, players.get(), monsters.get(), animals.get(), false);
+                      l.removeIf(e -> !ok(e, scan, r));
+                      if (l.isEmpty()) { clear(); return; }
+                      l.sort(Comparator.comparingDouble(this::score));
+
+                      LivingEntity best = l.get(0);
+                      if (lock.get() && target != null && target.isAlive() && l.contains(target)) best = target;
+                      if (best != target) { aim.reset(); target = best; }
+
+                      boolean enemyBlocking = target instanceof Player pl && pl.isBlocking();
+                      weapon(enemyBlocking && shieldBreak.get());
+
+                      boolean inReach = boxDist(target) <= r;
+                      AABB bb = Aim.boxAt(target, predict(target, autoPred.get(), pred.get()));
+                      boolean walls = wallsRange.get() >= boxDist(target);
+                      Vec3 point = aim.compute(mc.player, target, bb, inReach ? r : scan, walls);
+
+                      boolean ready = (customDelay.get() ? hitTimer == 0 : mc.player.getAttackStrengthScale(cdOffset.f()) >= 1f) && swCd == 0;
+                      boolean exiting = ignoreCdExit.get() && boxDist(target) > r - 0.2;
+                      boolean shieldHit = ignoreCdShield.get() && enemyBlocking && holdingAxe();
+                      boolean canHit = inReach && (ready || exiting || shieldHit);
+
+                      if (!critMode.is("Ignore") && canHit) {
+                          boolean falling = !mc.player.onGround() && mc.player.getDeltaMovement().y < 0
+                                  && !mc.player.isInWater() && !mc.player.onClimbable();
+                          if (!falling) {
+                              if (critMode.is("Always")) {
+                                  if (autoJump.get() && mc.player.onGround()) mc.options.keyJump.setDown(true);
+                                  canHit = false;
+                              } else if (autoJump.get() && mc.player.onGround()) {
+                                  mc.options.keyJump.setDown(true);
+                                  canHit = false;
+                              }
+                          } else if (autoJump.get()) mc.options.keyJump.setDown(false);
                       }
-                      if (best == null) { target = null; return; }
-                      if (best != target && (target == null || swCd == 0)) { target = best; swCd = switchDelay.i(); }
-                      if (target == null || !target.isAlive()) target = best;
-                      Vec3 pp = Aim.predicted(target, Aim.predTicks(autoPred.get(), pred.get()));
-                      AABB bb = Aim.boxAt(target, pp);
-                      if (!Aim.inReach(mc.player, bb, r)) return;
-                      int mode = aim.is("Head") ? 1 : aim.is("Body") ? 2 : 0;
-                      Vec3 point = Aim.bestPoint(mc.player, bb, r, mode, walls.get());
-                      if (rotate.get()) Aim.apply(mc.player, point, rotSpeed.f(), rotSpeed.f(), maxDeg.f(), gcd.get());
-                      if (atkCd > 0) return;
-                      if (cooldown.get() && mc.player.getAttackStrengthScale(0f) < 1f) return;
-                      if (iframes.get() && Compat.invuln(target) > 10) return;
-                      if (crits.get() && (mc.player.onGround() || mc.player.getDeltaMovement().y >= 0 || mc.player.isInWater())) return;
-                      if (validate.get() && !Aim.wouldHit(mc.player, bb, r)) return;
-                      mc.gameMode.attack(mc.player, target);
-                      if (swing.get()) mc.player.swing(InteractionHand.MAIN_HAND);
-                      atkCd = Math.max(1, (int) Math.round(20.0 / cps.get()));
+
+                      boolean lookOk = Rotations.angleTo(mc.player, point) <= lazyAngle.get();
+                      boolean doRotate = !lazyRotate.get() || !lookOk;
+                      if (rotTiming.is("Snap")) doRotate = doRotate && canHit;
+                      else if (rotTiming.is("OnTick")) doRotate = doRotate && inReach && ready;
+                      if (doRotate) Rotations.request(100, point, hSpeed.f(), vSpeed.f(), accel.f(),
+                              Rotations.mode(smooth.get()), steep.f(), mid.f(), err.f(), gcd.get());
+
+                      boolean blocking = mc.player.isBlocking();
+                      if (blocking && weBlock) {
+                          if (canHit && unblockWait == 0) { stopBlock(); unblockWait = pauseUnblock.i(); return; }
+                          if (!blockOn.get()) stopBlock();
+                      } else if (canHit && unblockWait == 0) {
+                          int n = 0;
+                          for (LivingEntity e : l) {
+                              if (n >= maxTargets.i()) break;
+                              if (boxDist(e) > r) continue;
+                              mc.gameMode.attack(mc.player, e);
+                              n++;
+                          }
+                          if (n > 0) {
+                              if (swing.get()) mc.player.swing(InteractionHand.MAIN_HAND);
+                              hitTimer = hitDelay.i();
+                              reblockWait = reblock.i();
+                          }
+                          return;
+                      }
+
+                      if (!inReach && failSwing.get() && failCd == 0 && boxDist(target) <= r + failRange.get()) {
+                          mc.player.swing(InteractionHand.MAIN_HAND);
+                          failCd = 6 + (int) (Math.random() * 6);
+                      }
+
+                      boolean wantBlock = blockOn.get() && shieldHand() != null
+                              && (inReach || onScan.get()) && danger(target)
+                              && (!prioritize.get() || !canHit);
+                      if (wantBlock && !mc.player.isBlocking() && reblockWait == 0 && unblockWait == 0) startBlock();
                   }
-                  @Override public void onDisable() { target = null; atkCd = 0; }
+
+                  void clear() {
+                      target = null; aim.reset();
+                      if (weBlock) stopBlock();
+                      if (swapBack.get() && prevSlot >= 0 && mc.player != null) {
+                          Compat.select(mc.player.getInventory(), prevSlot);
+                          prevSlot = -1;
+                      }
+                  }
+                  @Override public void onDisable() { clear(); hitTimer = 0; Rotations.reset(); }
               }
 
               public static class AimAssist extends Module {
                   final Num range = num("Range", 4.5, 2, 8, 0.1);
-                  final Num fov = num("FOV", 55, 5, 180, 1);
-                  final Num speed = num("Speed", 0.22, 0.01, 1, 0.01);
-                  final Num vertical = num("Vertical", 0.16, 0, 1, 0.01);
-                  final Num maxDeg = num("Max deg/tick", 12, 1, 60, 1);
-                  final Num human = num("Humanize", 0.12, 0, 0.6, 0.01);
+                  final Num fov = num("FOV", 60, 5, 180, 1);
+                  final Mode smooth = mode("Smoothing", "Sigmoid", "Sigmoid", "Linear", "Acceleration");
+                  final Num hSpeed = num("H deg/tick", 7, 0.5, 60, 0.5);
+                  final Num vSpeed = num("V deg/tick", 5, 0.5, 60, 0.5);
+                  final Num accel = num("Accel", 3, 0.5, 30, 0.5);
+                  final Num steep = num("Sigmoid steep", 12, 1, 20, 0.5);
+                  final Num mid = num("Sigmoid mid", 0.08, 0.01, 1, 0.01);
+                  final Num err = num("Error deg", 0.05, 0, 0.5, 0.01);
                   final Bool gcd = bool("GCD snap", true);
                   final Mode trigger = mode("Active", "Attacking", "Attacking", "Always", "Using");
+                  final Mode aimAt = mode("Aim point", "Head", "Head", "Body", "Smart");
                   final Bool players = bool("Players", true);
                   final Bool monsters = bool("Monsters", false);
-                  final Bool visible = bool("Visible only", true);
-                  final Mode aim = mode("Aim point", "Head", "Head", "Closest", "Body");
-                  public AimAssist() { super("AimAssist", "Плавно доводит прицел до цели", Cat.COMBAT, -1); }
+                  final Bool visibleOnly = bool("Visible only", true);
+                  final AimPoint aim = new AimPoint();
+
+                  public AimAssist() { super("AimAssist", "Плавный доворот, уступает KillAura", Cat.COMBAT, -1); }
+
                   @Override public void onTick() {
                       if (Compat.hasScreen(mc)) return;
                       if (trigger.is("Attacking") && !mc.options.keyAttack.isDown()) return;
                       if (trigger.is("Using") && !mc.options.keyUse.isDown()) return;
                       LivingEntity best = null; float ba = fov.f();
-                      for (LivingEntity e : Targets.get(range.get(), players.get(), monsters.get(), false, false)) {
-                          if (visible.get() && !Targets.visible(e)) continue;
-                          float a = Rot.angle(mc.player, Rot.aim(e, aim.is("Head")));
+                      for (LivingEntity e : Targets.get(range.get() + 2, players.get(), monsters.get(), false, false)) {
+                          if (!e.isAlive() || e.isSpectator()) continue;
+                          if (boxDist(e) > range.get()) continue;
+                          if (visibleOnly.get() && !Targets.visible(e)) continue;
+                          float a = Rotations.angleTo(mc.player, e.getBoundingBox().getCenter());
                           if (a < ba) { ba = a; best = e; }
                       }
                       if (best == null) return;
-                      AABB bb = Aim.boxAt(best, Aim.predicted(best, 1));
-                      int mode = aim.is("Head") ? 1 : aim.is("Body") ? 2 : 0;
-                      float h = speed.f() * (1f + (float) ((Math.random() - 0.5) * human.get()));
-                      float v = vertical.f() * (1f + (float) ((Math.random() - 0.5) * human.get()));
-                      Aim.apply(mc.player, Aim.bestPoint(mc.player, bb, range.get(), mode, !visible.get()),
-                              Math.max(0.01f, h), Math.max(0f, v), maxDeg.f(), gcd.get());
+                      AABB bb = Aim.boxAt(best, predict(best, true, 0));
+                      Vec3 pt;
+                      if (aimAt.is("Body")) pt = bb.getCenter();
+                      else if (aimAt.is("Smart")) pt = aim.compute(mc.player, best, bb, range.get(), !visibleOnly.get());
+                      else pt = new Vec3(bb.getCenter().x, bb.maxY - bb.getYsize() * 0.18, bb.getCenter().z);
+                      Rotations.request(50, pt, hSpeed.f(), vSpeed.f(), accel.f(),
+                              Rotations.mode(smooth.get()), steep.f(), mid.f(), err.f(), gcd.get());
                   }
+                  @Override public void onDisable() { aim.reset(); Rotations.reset(); }
               }
 
               public static class TriggerBot extends Module {
-                  final Num cps = num("CPS", 10, 1, 20, 1);
-                  final Num jitter = num("Jitter ticks", 0.5, 0, 4, 0.25);
+                  final Num cps = num("CPS", 12, 1, 20, 1);
+                  final Num jitter = num("Jitter ticks", 0.4, 0, 4, 0.1);
+                  final Num cdOffset = num("Cooldown offset", 0.5, 0, 1, 0.05);
+                  final Bool cooldown = bool("Vanilla cooldown", true);
                   final Bool players = bool("Players", true);
                   final Bool monsters = bool("Monsters", true);
-                  final Bool cooldown = bool("Vanilla cooldown", true);
-                  final Bool iframes = bool("Skip i-frames", true);
-                  final Bool validate = bool("Validate hit", true);
+                  final Bool animals = bool("Animals", false);
+                  final Bool skipShield = bool("Skip blocking", true);
+                  final Bool antiBot = bool("Anti-bot", true);
                   int cd;
-                  public TriggerBot() { super("TriggerBot", "Бьёт, когда прицел реально на цели", Cat.COMBAT, -1); }
+
+                  public TriggerBot() { super("TriggerBot", "Бьёт по цели под прицелом", Cat.COMBAT, -1); }
+
                   @Override public void onTick() {
                       if (cd > 0) cd--;
                       if (mc.gameMode == null || Compat.hasScreen(mc) || cd > 0) return;
-                      if (!(mc.hitResult instanceof EntityHitResult ehr)) return;
-                      if (!(ehr.getEntity() instanceof LivingEntity le) || !le.isAlive() || le.isSpectator()) return;
-                      if (le instanceof Player && !players.get()) return;
-                      if (le instanceof Monster && !monsters.get()) return;
-                      double r = Math.min(4.0, Compat.reach(mc.player));
-                      if (mc.player.distanceTo(le) > r + 1) return;
-                      if (cooldown.get() && mc.player.getAttackStrengthScale(0f) < 1f) return;
-                      if (iframes.get() && Compat.invuln(le) > 10) return;
-                      if (validate.get() && !Aim.wouldHit(mc.player, le.getBoundingBox(), r)) return;
+                      Entity e = mc.crosshairPickEntity;
+                      if (!(e instanceof LivingEntity le) || !le.isAlive() || le.isSpectator() || le.isDeadOrDying()) return;
+                      if (e instanceof Player pl) {
+                          if (!players.get() || pl.isCreative() || mc.player.isAlliedTo(pl)) return;
+                          if (antiBot.get() && mc.getConnection() != null && mc.getConnection().getPlayerInfo(pl.getUUID()) == null) return;
+                          if (skipShield.get() && pl.isBlocking() && !mc.player.getMainHandItem().is(ItemTags.AXES)) return;
+                      } else if (e instanceof Monster) { if (!monsters.get()) return; }
+                      else if (!animals.get()) return;
+                      if (boxDist(e) > Compat.reach(mc.player) + 0.5) return;
+                      if (cooldown.get() && mc.player.getAttackStrengthScale(cdOffset.f()) < 1f) return;
                       mc.gameMode.attack(mc.player, le);
                       mc.player.swing(InteractionHand.MAIN_HAND);
                       cd = Math.max(1, (int) Math.round(20.0 / cps.get() + Math.random() * jitter.get()));
+                  }
+              }
+
+              public static class RotCfg extends Module {
+                  final Mode look = mode("Look", "Camera", "Camera", "Silent");
+                  final Num hold = num("Hold ticks", 2, 0, 10, 1);
+                  final Num resetTicks = num("Ticks until reset", 5, 1, 30, 1);
+                  final Num resetThr = num("Reset threshold", 2, 0.5, 30, 0.5);
+                  final Num stopRate = num("ShortStop rate %", 0, 0, 25, 1);
+                  final Num failRate = num("Fail rate %", 0, 0, 20, 1);
+                  final Num failStr = num("Fail strength", 6, 1, 30, 0.5);
+                  public RotCfg() { super("Rotations", "Общий менеджер поворотов", Cat.CLIENT, -1, true); }
+                  @Override public void onTick() {
+                      Rotations.look = look.is("Silent") ? Rotations.Look.SILENT : Rotations.Look.CAMERA;
+                      Rotations.holdTicks = hold.i();
+                      Rotations.ticksUntilReset = resetTicks.i();
+                      Rotations.resetThreshold = resetThr.f();
+                      Rotations.stopRate = stopRate.f();
+                      Rotations.failRate = failRate.f();
+                      Rotations.failStrength = failStr.f();
                   }
               }
 
@@ -904,8 +1384,10 @@ jobs:
                   final Bool others = bool("Others", false);
                   final Mode style = mode("Style", "Corner", "Corner", "Full", "Bracket");
                   final Bool health = bool("Health bar", true);
+                  final Bool hpText = bool("HP text", false);
                   final Bool names = bool("Names", true);
                   final Bool distance = bool("Distance", true);
+                  final Bool item = bool("Held item", false);
                   final Bool tracers = bool("Tracers", false);
                   final Bool visibleOnly = bool("Visible only", false);
                   final Bool dimHidden = bool("Dim hidden", true);
@@ -913,7 +1395,7 @@ jobs:
                   record Entry(LivingEntity e, boolean vis) {}
                   List<Entry> cache = List.of();
 
-                  public Esp() { super("ESP", "Боксы, хп и трейсеры", Cat.VISUALS, -1); }
+                  public Esp() { super("ESP", "Боксы, хп, предмет, трейсеры", Cat.VISUALS, -1); }
 
                   @Override public void onTick() {
                       List<Entry> l = new ArrayList<>();
@@ -955,17 +1437,26 @@ jobs:
                               Draw.rect(g, a, b, 1, k, c); Draw.rect(g, a, f - k, 1, k, c);
                               Draw.rect(g, d - 1, b, 1, k, c); Draw.rect(g, d - 1, f - k, 1, k, c);
                           }
+                          float ratio = Anim.clamp(e.getHealth() / Math.max(1f, e.getMaxHealth()));
                           if (health.get()) {
-                              float r = Anim.clamp(e.getHealth() / Math.max(1f, e.getMaxHealth()));
                               Draw.rect(g, a - 4, b - 1, 2, bh + 2, 0xC0000000);
-                              Draw.rect(g, a - 4, (int) (f - bh * r), 2, Math.max(1, (int) (bh * r)),
-                                      Anim.alpha(r > 0.5f ? 0xFF4BE86A : r > 0.25f ? 0xFFE8C34B : 0xFFE84B4B, fade));
+                              Draw.rect(g, a - 4, (int) (f - bh * ratio), 2, Math.max(1, (int) (bh * ratio)),
+                                      Anim.alpha(ratio > 0.5f ? 0xFF4BE86A : ratio > 0.25f ? 0xFFE8C34B : 0xFFE84B4B, fade));
                           }
                           if (names.get()) {
-                              String n = e.getName().getString() + (distance.get() ? " §7" + (int) mc.player.distanceTo(e) + "m" : "");
+                              String n = e.getName().getString();
+                              if (distance.get()) n += " §7" + String.format("%.1fm", boxDist(e));
+                              if (hpText.get()) n += " §c" + String.format("%.1f", e.getHealth());
                               int tw = mc.font.width(n), tx = (a + d) / 2 - tw / 2;
                               Draw.rect(g, tx - 2, b - 12, tw + 4, 11, Anim.alpha(0x000000, 0.6f * fade));
                               Draw.text(g, mc.font, n, tx, b - 11, Anim.alpha(0xFFFFFF, fade));
+                          }
+                          if (item.get()) {
+                              ItemStack st = e.getMainHandItem();
+                              if (!st.isEmpty()) {
+                                  String s = st.getHoverName().getString();
+                                  Draw.text(g, mc.font, s, (a + d) / 2 - mc.font.width(s) / 2, f + 2, Anim.alpha(0xCFCFDA, fade));
+                              }
                           }
                           if (tracers.get()) {
                               Project.P p = Project.project(new Vec3(e.getX(), bb.minY, e.getZ()), pt);
@@ -997,10 +1488,11 @@ jobs:
                       var f = mc.font; int acc = Bro.accent();
                       int sw = mc.getWindow().getGuiScaledWidth(), sh = mc.getWindow().getGuiScaledHeight();
                       if (watermark.get()) {
-                          int w = f.width("BroClient") + 12;
+                          String tag = Rotations.silent() ? "BroClient §7[silent]" : "BroClient";
+                          int w = f.width(tag) + 12;
                           Draw.round(g, 4, 4, w, 13, 3, 0xB00D0D14);
                           Draw.rect(g, 4, 6, 2, 9, acc);
-                          Draw.text(g, f, "BroClient", 10, 6, acc);
+                          Draw.text(g, f, tag, 10, 6, acc);
                       }
                       if (arrayList.get()) {
                           List<Module> on = new ArrayList<>(Bro.modules.all().stream().filter(m -> m.isEnabled() && !m.locked).toList());
@@ -1020,14 +1512,15 @@ jobs:
                       }
                       if (targetHud.get() && killAura != null && killAura.target != null) {
                           var t = killAura.target;
-                          int w = 112, x = sw / 2 - w / 2, y = sh / 2 + 26;
-                          Draw.round(g, x, y, w, 30, 4, 0xC00D0D14);
+                          int w = 118, x = sw / 2 - w / 2, y = sh / 2 + 26;
+                          Draw.round(g, x, y, w, 32, 4, 0xC00D0D14);
                           Draw.rect(g, x + 4, y, w - 8, 1, acc);
                           Draw.text(g, f, t.getName().getString(), x + 6, y + 5, 0xFFFFFFFF);
                           float r = Anim.clamp(t.getHealth() / Math.max(1f, t.getMaxHealth()));
                           Draw.rect(g, x + 6, y + 17, w - 12, 3, 0xFF2A2A36);
                           Draw.rect(g, x + 6, y + 17, (int) ((w - 12) * r), 3, acc);
-                          Draw.text(g, f, String.format("%.1f hp  %dm", t.getHealth(), (int) mc.player.distanceTo(t)), x + 6, y + 23, 0xFFB8B8C8);
+                          String extra = mc.player.isBlocking() ? " §b[block]" : "";
+                          Draw.text(g, f, String.format("%.1f hp  %.1fm  arm %d", t.getHealth(), boxDist(t), t.getArmorValue()) + extra, x + 6, y + 23, 0xFFB8B8C8);
                       }
                       if (toasts.get()) {
                           int y = sh - 20;
@@ -1107,12 +1600,13 @@ jobs:
                   boolean eating;
                   public AutoEat() { super("AutoEat", "Ест из хотбара при голоде", Cat.PLAYER, -1); }
                   @Override public void onTick() {
+                      if (mc.player.isBlocking()) { stop(); return; }
                       if (mc.player.getFoodData().getFoodLevel() > hunger.get()) { stop(); return; }
                       Inventory inv = mc.player.getInventory();
                       int slot = -1;
-                      for (int i = 0; i < 9; i++) { ItemStack st = inv.getItem(i); if (st.get(DataComponents.FOOD) != null) { slot = i; break; } }
+                      for (int i = 0; i < 9; i++) if (inv.getItem(i).get(DataComponents.FOOD) != null) { slot = i; break; }
                       if (slot == -1) { stop(); return; }
-                      Compat.select(inv, slot);
+                      if (Compat.selected(inv) != slot) { Compat.select(inv, slot); return; }
                       mc.options.keyUse.setDown(true);
                       eating = true;
                   }
@@ -1127,6 +1621,7 @@ jobs:
                   @Override public void onTick() {
                       if (mc.gameMode == null || mc.player.containerMenu != mc.player.inventoryMenu) return;
                       if (mc.player.getOffhandItem().is(Items.TOTEM_OF_UNDYING)) return;
+                      if (mc.player.isBlocking()) return;
                       if (cd-- > 0) return;
                       Inventory inv = mc.player.getInventory();
                       int found = -1;
@@ -1162,9 +1657,256 @@ jobs:
                           var log = LoggerFactory.getLogger("BroClient");
                           log.info("=== BroClient diagnostics ===");
                           for (String s : Compat.report()) log.info(s);
-                          log.info("window={} ping={}", Compat.window(), Compat.ping());
+                          log.info("moveHook={} silent={} look={}", Rotations.moveHook, Rotations.silent(), Rotations.look);
+                          log.info("velocity={} noFall={} velHits={}", Extra.velocityOn, Extra.noFallOn, Extra.velHits);
+                          log.info("blocking={} auraTarget={}", mc.player != null && mc.player.isBlocking(),
+                                  killAura != null && killAura.target != null);
                           Notify.push("Отчёт в latest.log");
                       });
+                  }
+              }
+          }
+          JAVA
+
+          cat > src/main/java/bro/client/Extra.java <<'JAVA'
+          package bro.client;
+
+          import bro.client.Module.Cat;
+          import bro.client.Setting.*;
+          import bro.client.Util.Compat;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.core.BlockPos;
+          import net.minecraft.core.Direction;
+          import net.minecraft.core.registries.BuiltInRegistries;
+          import net.minecraft.world.InteractionHand;
+          import net.minecraft.world.entity.Entity;
+          import net.minecraft.world.entity.LivingEntity;
+          import net.minecraft.world.entity.player.Inventory;
+          import net.minecraft.world.inventory.ClickType;
+          import net.minecraft.world.inventory.Slot;
+          import net.minecraft.world.item.BlockItem;
+          import net.minecraft.world.item.ItemStack;
+          import net.minecraft.world.level.block.state.BlockState;
+          import net.minecraft.world.phys.BlockHitResult;
+          import net.minecraft.world.phys.Vec3;
+
+          public final class Extra {
+              public static boolean velocityOn, noFallOn;
+              public static float velH = 1f, velV = 1f;
+              public static int velHits;
+
+              static Minecraft mc() { return Minecraft.getInstance(); }
+
+              public static Module[] create() {
+                  return new Module[]{new Velocity(), new NoFall(), new AutoClicker(), new KeepSprint(),
+                          new SuperKB(), new ChestStealer(), new AutoArmor(), new Scaffold()};
+              }
+
+              static boolean sprintable() {
+                  var p = mc().player;
+                  return p != null && mc().options.keyUp.isDown() && !p.isInWater() && p.getFoodData().getFoodLevel() > 6;
+              }
+
+              public static class Velocity extends Module {
+                  final Num horizontal = num("Horizontal %", 0, 0, 100, 1);
+                  final Num vertical = num("Vertical %", 0, 0, 100, 1);
+                  final Bool onlyHurt = bool("Only when hurt", false);
+                  public Velocity() { super("Velocity", "Гасит отдачу от ударов", Cat.COMBAT, -1); }
+                  @Override public void onTick() {
+                      velH = horizontal.f() / 100f;
+                      velV = vertical.f() / 100f;
+                      velocityOn = !onlyHurt.get() || Compat.invuln(mc.player) > 0;
+                  }
+                  @Override public void onDisable() { velocityOn = false; }
+              }
+
+              public static class NoFall extends Module {
+                  final Num distance = num("Fall distance", 2.5, 1, 10, 0.5);
+                  public NoFall() { super("NoFall", "Подменяет onGround при падении", Cat.MOVEMENT, -1); }
+                  @Override public void onTick() { noFallOn = mc.player.fallDistance > distance.get(); }
+                  @Override public void onDisable() { noFallOn = false; }
+              }
+
+              public static class AutoClicker extends Module {
+                  final Num cps = num("CPS", 11, 1, 20, 0.5);
+                  final Num jitter = num("Jitter %", 22, 0, 60, 1);
+                  final Num burstRate = num("Burst chance %", 8, 0, 40, 1);
+                  final Num fatigue = num("Fatigue %", 8, 0, 40, 1);
+                  final Bool onlyHeld = bool("Only while LMB", true);
+                  final Bool cooldown = bool("Vanilla cooldown", true);
+                  final Bool yieldAura = bool("Yield to KillAura", true);
+                  final Bool yieldTrigger = bool("Yield to TriggerBot", true);
+                  final Bool swing = bool("Swing", true);
+                  int cd, burst;
+                  double drift;
+
+                  public AutoClicker() { super("AutoClicker", "Человеческие клики по цели", Cat.COMBAT, -1); }
+
+                  @Override public void onTick() {
+                      if (cd > 0) cd--;
+                      if (mc.gameMode == null || Compat.hasScreen(mc)) return;
+                      if (yieldAura.get() && Mods.killAura != null && Mods.killAura.isEnabled()) return;
+                      if (yieldTrigger.get() && Bro.modules.on("TriggerBot")) return;
+                      if (onlyHeld.get() && !mc.options.keyAttack.isDown()) return;
+                      Entity e = mc.crosshairPickEntity;
+                      if (!(e instanceof LivingEntity le) || !le.isAlive() || le.isSpectator()) return;
+                      if (Mods.boxDist(e) > Compat.reach(mc.player) + 0.5) return;
+                      if (cooldown.get() && mc.player.getAttackStrengthScale(0.5f) < 1f) return;
+                      if (cd > 0) return;
+
+                      drift = Math.max(-1, Math.min(1, drift + (Math.random() - 0.5) * 0.4));
+                      double rate = Math.max(1, cps.get() * (1 - fatigue.get() / 100 * (drift * 0.5 + 0.5)));
+                      double base = 20.0 / rate;
+                      int wait = Math.max(1, (int) Math.round(base + base * (jitter.get() / 100) * (Math.random() - 0.5) * 2));
+                      if (burst > 0) { burst--; wait = 1; }
+                      else if (Math.random() * 100 < burstRate.get()) burst = 1;
+
+                      mc.gameMode.attack(mc.player, le);
+                      if (swing.get()) mc.player.swing(InteractionHand.MAIN_HAND);
+                      cd = wait;
+                  }
+              }
+
+              public static class KeepSprint extends Module {
+                  public KeepSprint() { super("KeepSprint", "Атака не сбивает спринт", Cat.COMBAT, -1); }
+                  @Override public void onTick() { if (sprintable()) mc.player.setSprinting(true); }
+              }
+
+              public static class SuperKB extends Module {
+                  final Bool needTarget = bool("Only with target", true);
+                  public SuperKB() { super("SuperKnockback", "Sprint-reset перед ударом", Cat.COMBAT, -1); }
+                  @Override public void onTick() {
+                      if (!sprintable()) return;
+                      if (needTarget.get()) {
+                          boolean t = (Mods.killAura != null && Mods.killAura.target != null)
+                                  || mc.crosshairPickEntity instanceof LivingEntity;
+                          if (!t) return;
+                      }
+                      if (mc.player.getAttackStrengthScale(0.5f) < 0.85f) return;
+                      mc.player.setSprinting(false);
+                      mc.player.setSprinting(true);
+                  }
+              }
+
+              public static class ChestStealer extends Module {
+                  final Num delay = num("Delay ticks", 2, 0, 10, 1);
+                  final Bool close = bool("Close when empty", true);
+                  final Bool stealAll = bool("Include player slots", false);
+                  int cd;
+                  public ChestStealer() { super("ChestStealer", "Выгребает контейнер", Cat.PLAYER, -1); }
+                  @Override public void onTick() {
+                      if (mc.gameMode == null) return;
+                      var menu = mc.player.containerMenu;
+                      if (menu == mc.player.inventoryMenu) return;
+                      if (cd-- > 0) return;
+                      for (Slot s : menu.slots) {
+                          if (!s.hasItem()) continue;
+                          if (!stealAll.get() && s.container == mc.player.getInventory()) continue;
+                          mc.gameMode.handleInventoryMouseClick(menu.containerId, s.index, 0, ClickType.QUICK_MOVE, mc.player);
+                          cd = delay.i();
+                          return;
+                      }
+                      if (close.get()) mc.player.closeContainer();
+                  }
+              }
+
+              public static class AutoArmor extends Module {
+                  final Num delay = num("Delay ticks", 4, 1, 20, 1);
+                  final Bool inCombat = bool("Allow in combat", false);
+                  int cd;
+                  public AutoArmor() { super("AutoArmor", "Надевает лучшую броню", Cat.PLAYER, -1); }
+
+                  int tier(String p) {
+                      if (p.startsWith("netherite")) return 6;
+                      if (p.startsWith("diamond")) return 5;
+                      if (p.startsWith("iron")) return 4;
+                      if (p.startsWith("chainmail")) return 3;
+                      if (p.startsWith("golden")) return 2;
+                      if (p.startsWith("leather")) return 1;
+                      return 0;
+                  }
+                  int kind(String p) {
+                      if (p.endsWith("_helmet")) return 0;
+                      if (p.endsWith("_chestplate")) return 1;
+                      if (p.endsWith("_leggings")) return 2;
+                      if (p.endsWith("_boots")) return 3;
+                      return -1;
+                  }
+                  String path(ItemStack s) {
+                      String id = String.valueOf(BuiltInRegistries.ITEM.getKey(s.getItem()));
+                      int i = id.indexOf(':');
+                      return i >= 0 ? id.substring(i + 1) : id;
+                  }
+
+                  @Override public void onTick() {
+                      if (mc.gameMode == null || mc.player.containerMenu != mc.player.inventoryMenu) return;
+                      if (!inCombat.get() && Mods.killAura != null && Mods.killAura.target != null) return;
+                      if (cd-- > 0) return;
+                      Inventory inv = mc.player.getInventory();
+                      for (int k = 0; k < 4; k++) {
+                          ItemStack cur = inv.getItem(39 - k);
+                          int bestSlot = -1, bestTier = cur.isEmpty() ? 0 : tier(path(cur));
+                          for (int i = 0; i < 36; i++) {
+                              ItemStack s = inv.getItem(i);
+                              if (s.isEmpty() || kind(path(s)) != k) continue;
+                              int t = tier(path(s));
+                              if (t > bestTier) { bestTier = t; bestSlot = i; }
+                          }
+                          if (bestSlot < 0) continue;
+                          int src = bestSlot < 9 ? 36 + bestSlot : bestSlot;
+                          int id = mc.player.inventoryMenu.containerId;
+                          mc.gameMode.handleInventoryMouseClick(id, src, 0, ClickType.PICKUP, mc.player);
+                          mc.gameMode.handleInventoryMouseClick(id, 5 + k, 0, ClickType.PICKUP, mc.player);
+                          mc.gameMode.handleInventoryMouseClick(id, src, 0, ClickType.PICKUP, mc.player);
+                          cd = delay.i();
+                          return;
+                      }
+                  }
+              }
+
+              public static class Scaffold extends Module {
+                  final Bool rotate = bool("Rotate", true);
+                  final Num hSpeed = num("H deg/tick", 120, 10, 180, 1);
+                  final Bool onlyMoving = bool("Only when moving", true);
+                  final Bool swing = bool("Swing", true);
+                  int cd;
+
+                  public Scaffold() { super("Scaffold", "Ставит блоки под ноги", Cat.MOVEMENT, -1); }
+
+                  int blockSlot() {
+                      Inventory inv = mc.player.getInventory();
+                      for (int i = 0; i < 9; i++) if (inv.getItem(i).getItem() instanceof BlockItem) return i;
+                      return -1;
+                  }
+
+                  @Override public void onTick() {
+                      if (mc.gameMode == null || Compat.hasScreen(mc)) return;
+                      if (cd-- > 0) return;
+                      if (onlyMoving.get() && Math.abs(mc.player.getDeltaMovement().x) < 0.02
+                              && Math.abs(mc.player.getDeltaMovement().z) < 0.02) return;
+                      if (mc.player.getDeltaMovement().y > 0.1) return;
+
+                      BlockPos below = BlockPos.containing(mc.player.getX(), mc.player.getY() - 0.6, mc.player.getZ());
+                      if (!mc.level.getBlockState(below).isAir()) return;
+
+                      Inventory inv = mc.player.getInventory();
+                      int slot = blockSlot();
+                      if (slot < 0) return;
+                      if (Compat.selected(inv) != slot) { Compat.select(inv, slot); cd = 1; return; }
+
+                      for (Direction d : Direction.values()) {
+                          BlockPos sup = below.relative(d);
+                          BlockState ss = mc.level.getBlockState(sup);
+                          if (ss.isAir()) continue;
+                          Vec3 hit = Vec3.atCenterOf(sup).add(Vec3.atLowerCornerOf(d.getOpposite().getNormal()).scale(0.5));
+                          if (rotate.get()) Rotations.request(80, hit, hSpeed.f(), hSpeed.f(), 40f,
+                                  Rotations.Mode.SIGMOID, 10f, 0.15f, 0.05f, true);
+                          mc.gameMode.useItemOn(mc.player, InteractionHand.MAIN_HAND,
+                                  new BlockHitResult(hit, d.getOpposite(), sup, false));
+                          if (swing.get()) mc.player.swing(InteractionHand.MAIN_HAND);
+                          cd = 1;
+                          return;
+                      }
                   }
               }
           }
@@ -1192,6 +1934,7 @@ jobs:
               public static Config cfg;
               private static Gui guiInstance;
               private static boolean ready, loaded, failed;
+              private static long lastHudNs;
               private static final Set<Integer> HELD = new HashSet<>();
 
               public static void init() {
@@ -1200,6 +1943,7 @@ jobs:
                   modules = new Module.Registry();
                   ccfg = new Mods.ClientCfg();
                   modules.add(Mods.create());
+                  modules.add(Extra.create());
                   modules.add(ccfg);
                   cfg = new Config();
               }
@@ -1259,7 +2003,10 @@ jobs:
                               if (down && !was && !screen) { m.toggle(); cfg.save(); }
                           }
                       }
-                      if (mc.player != null && mc.level != null) modules.tick();
+                      if (mc.player != null && mc.level != null) {
+                          modules.tick();
+                          Rotations.update(mc.player);
+                      } else Rotations.update(null);
                   } catch (Throwable t) {
                       failed = true;
                       LoggerFactory.getLogger("BroClient").error("tick failed, client disabled", t);
@@ -1268,6 +2015,9 @@ jobs:
 
               public static void hud(GuiGraphics g, float pt) {
                   if (!ready || failed) return;
+                  long now = System.nanoTime();
+                  if (now - lastHudNs < 2000000L) return;
+                  lastHudNs = now;
                   try {
                       Minecraft mc = Minecraft.getInstance();
                       if (mc == null) return;
@@ -1414,8 +2164,7 @@ jobs:
                       for (Cat c : Cat.values()) { Panel p = new Panel(c, x, TOP + 8); p.y = p.ty + 14; panels.add(p); x += W + 8; }
                   }
                   for (Panel p : panels) build(p);
-                  appear = 0;
-                  wantClose = false;
+                  appear = 0; wantClose = false;
                   prime();
               }
 
@@ -1790,245 +2539,158 @@ jobs:
           }
           JAVA
 
+          cat > src/main/java/bro/client/mixin/GuiMixin.java <<'JAVA'
+          package bro.client.mixin;
+
+          import bro.client.Bro;
+          import net.minecraft.client.gui.Gui;
+          import net.minecraft.client.gui.GuiGraphics;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Coerce;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(Gui.class)
+          public class GuiMixin {
+              @Inject(method = "render", at = @At("TAIL"), require = 0)
+              private void bro$hud(GuiGraphics graphics, @Coerce Object tracker, CallbackInfo ci) {
+                  Bro.hud(graphics, 1.0f);
+              }
+          }
+          JAVA
+
+          cat > src/main/java/bro/client/mixin/MoveMixin.java <<'JAVA'
+          package bro.client.mixin;
+
+          import bro.client.Extra;
+          import bro.client.Rotations;
+          import net.minecraft.client.player.LocalPlayer;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.Unique;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(LocalPlayer.class)
+          public class MoveMixin {
+              @Unique private float bro$y, bro$x;
+              @Unique private boolean bro$swap, bro$g, bro$gSwap;
+
+              @Inject(method = "sendPosition", at = @At("HEAD"), require = 0)
+              private void bro$pre(CallbackInfo ci) {
+                  Rotations.moveHook = true;
+                  LocalPlayer self = (LocalPlayer) (Object) this;
+                  if (Rotations.silent()) {
+                      bro$y = self.getYRot(); bro$x = self.getXRot(); bro$swap = true;
+                      self.setYRot(Rotations.serverYaw());
+                      self.setXRot(Rotations.serverPitch());
+                  }
+                  if (Extra.noFallOn && self.fallDistance > 2.5f) {
+                      bro$g = self.onGround(); bro$gSwap = true;
+                      self.setOnGround(true);
+                  }
+              }
+
+              @Inject(method = "sendPosition", at = @At("RETURN"), require = 0)
+              private void bro$post(CallbackInfo ci) {
+                  LocalPlayer self = (LocalPlayer) (Object) this;
+                  if (bro$swap) { bro$swap = false; self.setYRot(bro$y); self.setXRot(bro$x); }
+                  if (bro$gSwap) { bro$gSwap = false; self.setOnGround(bro$g); }
+              }
+          }
+          JAVA
+
+          cat > src/main/java/bro/client/mixin/PacketMixin.java <<'JAVA'
+          package bro.client.mixin;
+
+          import bro.client.Extra;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.multiplayer.ClientPacketListener;
+          import net.minecraft.world.phys.Vec3;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Coerce;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          import java.lang.reflect.Method;
+
+          @Mixin(ClientPacketListener.class)
+          public class PacketMixin {
+              @Inject(method = "handleSetEntityMotion", at = @At("RETURN"), require = 0)
+              private void bro$velocity(@Coerce Object pkt, CallbackInfo ci) {
+                  if (!Extra.velocityOn) return;
+                  Minecraft mc = Minecraft.getInstance();
+                  if (mc.player == null) return;
+                  try {
+                      int id = -1;
+                      for (Method m : pkt.getClass().getMethods()) {
+                          if (m.getParameterCount() == 0 && m.getReturnType() == int.class
+                                  && m.getName().toLowerCase().contains("id")) {
+                              id = (Integer) m.invoke(pkt);
+                              break;
+                          }
+                      }
+                      if (id != mc.player.getId()) return;
+                      Vec3 v = mc.player.getDeltaMovement();
+                      mc.player.setDeltaMovement(v.x * Extra.velH, v.y * Extra.velV, v.z * Extra.velH);
+                      Extra.velHits++;
+                  } catch (Throwable ignored) {}
+              }
+          }
+          JAVA
+
           cat > src/main/java/bro/client/ForgeBus.java <<'JAVA'
           package bro.client;
 
           import net.minecraft.client.Minecraft;
-          import net.minecraft.client.gui.GuiGraphics;
           import org.slf4j.Logger;
           import org.slf4j.LoggerFactory;
 
-          import java.io.File;
           import java.lang.reflect.Method;
-          import java.lang.reflect.Proxy;
-          import java.net.URI;
-          import java.net.URL;
-          import java.util.ArrayList;
           import java.util.Arrays;
-          import java.util.Enumeration;
-          import java.util.LinkedHashSet;
-          import java.util.List;
-          import java.util.Map;
-          import java.util.Optional;
-          import java.util.Set;
-          import java.util.concurrent.ConcurrentHashMap;
           import java.util.function.Consumer;
-          import java.util.jar.JarEntry;
-          import java.util.jar.JarFile;
 
           public final class ForgeBus {
               private static final Logger LOG = LoggerFactory.getLogger("BroClient");
-              private static final Map<Class<?>, Optional<Method>> GG = new ConcurrentHashMap<>();
               private static boolean installed, ticker;
-              private static Method reg;
-              private static long lastHud;
-              private static List<String> all;
 
               public static void install() {
                   if (installed) return;
                   installed = true;
                   if (!isClient()) { LOG.info("server side, skip"); return; }
-
                   Object bus = staticField("net.minecraftforge.common.MinecraftForge", "EVENT_BUS");
                   if (bus == null) { LOG.error("EVENT_BUS not found"); fallbackTicker(); return; }
                   LOG.info("bus = {}", bus.getClass().getName());
-                  reg = findReg(bus);
-                  if (reg == null) {
-                      for (Method m : bus.getClass().getMethods())
-                          if (m.getName().toLowerCase().contains("listen") || m.getName().equals("register"))
-                              LOG.info("bus.{}{}", m.getName(), Arrays.toString(m.getParameterTypes()));
-                      LOG.error("no addListener(Class,Consumer)");
-                      fallbackTicker();
-                      return;
-                  }
-
-                  Set<String> tickC = new LinkedHashSet<>();
-                  tickC.add("net.minecraftforge.client.event.ClientTickEvent$Post");
-                  tickC.add("net.minecraftforge.event.TickEvent$ClientTickEvent$Post");
-                  for (String c : scan("TickEvent")) if (c.contains("Client") && (c.endsWith("$Post") || c.endsWith("$End"))) tickC.add(c);
-                  String tick = null;
-                  for (String n : tickC) if (listen(bus, n, ev -> Bro.tick(Minecraft.getInstance()))) { tick = n; break; }
-                  if (tick != null) LOG.info("tick hook: {}", tick);
-                  else { LOG.warn("no tick hook, fallback ticker"); fallbackTicker(); }
-
-                  Set<String> hudC = new LinkedHashSet<>();
-                  hudC.add("net.minecraftforge.client.event.RenderGuiEvent$Post");
-                  hudC.add("net.minecraftforge.client.event.RenderGuiOverlayEvent$Post");
-                  for (String c : scan("Gui")) if (c.startsWith("net.minecraftforge.client.event.") && c.endsWith("$Post")) hudC.add(c);
-                  for (String c : scan("Render")) if (c.startsWith("net.minecraftforge.client.event.") && c.endsWith("$Post")) hudC.add(c);
-                  int n = 0;
-                  for (String c : hudC) { if (n >= 40) break; if (listen(bus, c, ForgeBus::render)) n++; }
-                  LOG.info("gui hooks registered: {}", n);
-                  hookLayers();
-              }
-
-              private static Method findReg(Object bus) {
+                  Method reg = null;
                   for (Method m : bus.getClass().getMethods()) {
                       if (!m.getName().equals("addListener") || m.getParameterCount() != 2) continue;
                       Class<?>[] p = m.getParameterTypes();
-                      if (p[0] == Class.class && p[1].isAssignableFrom(Consumer.class)) return m;
+                      if (p[0] == Class.class && p[1].isAssignableFrom(Consumer.class)) { reg = m; break; }
                   }
-                  return null;
-              }
-
-              private static boolean listen(Object bus, String className, Consumer<Object> handler) {
-                  try {
-                      Class<?> cls = Class.forName(className);
-                      reg.invoke(bus, cls, handler);
-                      return true;
-                  } catch (ClassNotFoundException e) {
-                      return false;
-                  } catch (Throwable t) {
-                      LOG.warn("listen {} failed: {}", className, t.toString());
-                      return false;
+                  if (reg == null) {
+                      for (Method m : bus.getClass().getMethods())
+                          if (m.getName().toLowerCase().contains("listen")) LOG.info("bus.{}{}", m.getName(), Arrays.toString(m.getParameterTypes()));
+                      LOG.warn("no addListener(Class,Consumer); fallback ticker");
+                      fallbackTicker();
+                      return;
                   }
-              }
-
-              private static void render(Object ev) {
-                  if (ev == null) return;
-                  Optional<Method> om = GG.computeIfAbsent(ev.getClass(), c -> {
-                      for (Method m : c.getMethods())
-                          if (m.getParameterCount() == 0 && m.getReturnType() == GuiGraphics.class) return Optional.of(m);
-                      return Optional.empty();
-                  });
-                  if (om.isEmpty()) return;
-                  long now = System.nanoTime();
-                  if (now - lastHud < 2000000L) return;
-                  try {
-                      GuiGraphics g = (GuiGraphics) om.get().invoke(ev);
-                      if (g != null) { lastHud = now; Bro.hud(g, 1.0f); }
-                  } catch (Throwable ignored) {}
-              }
-
-              private static void hudOnce(GuiGraphics g) {
-                  long now = System.nanoTime();
-                  if (now - lastHud < 2000000L) return;
-                  lastHud = now;
-                  Bro.hud(g, 1.0f);
-              }
-
-              private static void hookLayers() {
-                  Object mb = modBus();
-                  if (mb == null) { LOG.info("mod bus not reachable"); return; }
-                  Method r = findReg(mb);
-                  if (r == null) { LOG.info("mod bus has no addListener"); return; }
-                  try {
-                      Class<?> ev = Class.forName("net.minecraftforge.client.event.RegisterGuiLayersEvent");
-                      Consumer<Object> h = ForgeBus::registerLayer;
-                      r.invoke(mb, ev, h);
-                      LOG.info("layers event hooked");
-                  } catch (Throwable t) {
-                      LOG.info("no layers event");
+                  String[] names = {
+                      "net.minecraftforge.client.event.ClientTickEvent$Post",
+                      "net.minecraftforge.event.TickEvent$ClientTickEvent$Post",
+                      "net.minecraftforge.client.event.ClientTickEvent$End"
+                  };
+                  for (String n : names) {
+                      try {
+                          reg.invoke(bus, Class.forName(n), (Consumer<Object>) ev -> Bro.tick(Minecraft.getInstance()));
+                          LOG.info("tick hook: {}", n);
+                          return;
+                      } catch (ClassNotFoundException ignored) {
+                      } catch (Throwable t) { LOG.warn("listen {} failed: {}", n, t.toString()); }
                   }
-              }
-
-              private static Object modBus() {
-                  try {
-                      Class<?> c = Class.forName("net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext");
-                      Object ctx = c.getMethod("get").invoke(null);
-                      for (Method m : c.getMethods())
-                          if (m.getParameterCount() == 0 && m.getName().toLowerCase().contains("bus")) return m.invoke(ctx);
-                  } catch (Throwable ignored) {}
-                  try {
-                      Object list = Class.forName("net.minecraftforge.fml.ModList").getMethod("get").invoke(null);
-                      Object opt = list.getClass().getMethod("getModContainerById", String.class).invoke(list, "broclient");
-                      Object cont = opt.getClass().getMethod("orElse", Object.class).invoke(opt, (Object) null);
-                      if (cont != null) for (Method m : cont.getClass().getMethods())
-                          if (m.getParameterCount() == 0 && m.getName().toLowerCase().contains("eventbus")) return m.invoke(cont);
-                  } catch (Throwable ignored) {}
-                  return null;
-              }
-
-              private static void registerLayer(Object e) {
-                  try {
-                      Method target = null;
-                      for (Method m : e.getClass().getMethods()) {
-                          if (m.getParameterCount() != 2 || !m.getName().startsWith("register")) continue;
-                          if (!m.getParameterTypes()[1].isInterface()) continue;
-                          if (m.getParameterTypes()[0] == String.class) continue;
-                          if (m.getName().equals("registerAboveAll")) { target = m; break; }
-                          if (target == null) target = m;
-                      }
-                      if (target == null) { LOG.warn("no layer register method"); return; }
-                      Class<?> idType = target.getParameterTypes()[0];
-                      Class<?> layerType = target.getParameterTypes()[1];
-                      Object id = makeId(idType);
-                      Object layer = Proxy.newProxyInstance(layerType.getClassLoader(), new Class<?>[]{layerType}, (p, m, args) -> {
-                          String nm = m.getName();
-                          if (nm.equals("toString")) return "BroClientHud";
-                          if (nm.equals("hashCode")) return System.identityHashCode(p);
-                          if (nm.equals("equals")) return p == (args == null ? null : args[0]);
-                          if (args != null) for (Object o : args) if (o instanceof GuiGraphics gg) { hudOnce(gg); return null; }
-                          Class<?> rt = m.getReturnType();
-                          if (rt == boolean.class) return false;
-                          if (rt == int.class) return 0;
-                          if (rt == long.class) return 0L;
-                          if (rt == float.class) return 0f;
-                          if (rt == double.class) return 0d;
-                          return null;
-                      });
-                      target.invoke(e, id, layer);
-                      LOG.info("HUD layer registered via {}", target.getName());
-                  } catch (Throwable t) {
-                      LOG.warn("layer registration failed: {}", t.toString());
-                  }
-              }
-
-              private static Object makeId(Class<?> t) throws Exception {
-                  try { return t.getMethod("fromNamespaceAndPath", String.class, String.class).invoke(null, "broclient", "hud"); } catch (Throwable ignored) {}
-                  try { return t.getMethod("parse", String.class).invoke(null, "broclient:hud"); } catch (Throwable ignored) {}
-                  try { return t.getConstructor(String.class, String.class).newInstance("broclient", "hud"); } catch (Throwable ignored) {}
-                  return t.getConstructor(String.class).newInstance("broclient:hud");
-              }
-
-              private static List<String> scan(String key) {
-                  List<String> out = new ArrayList<>();
-                  for (String cn : classes()) if (cn.contains(key)) out.add(cn);
-                  LOG.info("scan '{}' -> {}", key, out.size());
-                  return out;
-              }
-
-              private static List<String> classes() {
-                  if (all != null) return all;
-                  all = new ArrayList<>();
-                  for (File f : jars()) {
-                      try (JarFile jf = new JarFile(f)) {
-                          Enumeration<JarEntry> e = jf.entries();
-                          while (e.hasMoreElements()) {
-                              String nm = e.nextElement().getName();
-                              if (nm.endsWith(".class")) all.add(nm.substring(0, nm.length() - 6).replace('/', '.'));
-                          }
-                      } catch (Throwable ignored) {}
-                  }
-                  LOG.info("forge classes: {}", all.size());
-                  return all;
-              }
-
-              private static List<File> jars() {
-                  List<File> out = new ArrayList<>();
-                  try {
-                      URL loc = Class.forName("net.minecraftforge.common.MinecraftForge")
-                              .getProtectionDomain().getCodeSource().getLocation();
-                      add(out, loc == null ? null : loc.toString());
-                  } catch (Throwable ignored) {}
-                  try {
-                      URL r = ForgeBus.class.getClassLoader().getResource("net/minecraftforge/common/MinecraftForge.class");
-                      add(out, r == null ? null : r.toString());
-                  } catch (Throwable ignored) {}
-                  return out;
-              }
-
-              private static void add(List<File> out, String s) {
-                  if (s == null) return;
-                  try {
-                      int i = s.indexOf("file:");
-                      if (i < 0) return;
-                      s = s.substring(i);
-                      int b = s.indexOf("!");
-                      if (b > 0) s = s.substring(0, b);
-                      File f = new File(new URI(s));
-                      if (f.isFile() && !out.contains(f)) out.add(f);
-                  } catch (Throwable ignored) {}
+                  LOG.warn("no tick event; fallback ticker");
+                  fallbackTicker();
               }
 
               private static boolean isClient() {
