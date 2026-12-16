@@ -1898,7 +1898,8 @@ jobs:
                           BlockPos sup = below.relative(d);
                           BlockState ss = mc.level.getBlockState(sup);
                           if (ss.isAir()) continue;
-                          Vec3 hit = Vec3.atCenterOf(sup).add(Vec3.atLowerCornerOf(d.getOpposite().getNormal()).scale(0.5));
+                          Vec3 off = new Vec3(below.getX() - sup.getX(), below.getY() - sup.getY(), below.getZ() - sup.getZ());
+                          Vec3 hit = Vec3.atCenterOf(sup).add(off.scale(0.5));
                           if (rotate.get()) Rotations.request(80, hit, hSpeed.f(), hSpeed.f(), 40f,
                                   Rotations.Mode.SIGMOID, 10f, 0.15f, 0.05f, true);
                           mc.gameMode.useItemOn(mc.player, InteractionHand.MAIN_HAND,
